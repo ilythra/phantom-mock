@@ -14,7 +14,7 @@ import { getAdapter } from '../transmux/registry.js';
 import { openaiAdapter } from '../transmux/adapters/openai.js';
 import type { AdapterContext, TransmuxProtocol } from '../transmux/types.js';
 import { sendRequestToNode, isNodeConnected } from '../reverseWebSocket.js';
-import { ActiveChatRun, activeRuns } from '../chatRunManager.js';
+import { ActiveChatRun, activeRuns, estimateServerTokens } from '../chatRunManager.js';
 
 // 存储流式响应的内容（用于会话自动更新）
 const streamContentMap = new Map<string, string>();
@@ -64,31 +64,52 @@ router.post('/', async (req: AuthRequest, res: Response) => {
       });
     }
 
-    // 自动会话更新：如果提供了sessionId，自动更新会话
+    // 自动会话更新：如果提供了sessionId，由后端统一持久化用户消息与标题（支持回滚重发/编辑）
     const sessionId = body.sessionId;
+    const baseMessageCount = typeof body.baseMessageCount === 'number' ? body.baseMessageCount : undefined;
+    const userFiles = Array.isArray(body.userFiles) ? body.userFiles : undefined;
+    const userDisplayText = typeof body.userDisplayText === 'string' ? body.userDisplayText : undefined;
+    delete body.baseMessageCount;
+    delete body.userFiles;
+    delete body.userDisplayText;
+
     if (sessionId) {
       try {
-        const { getChatSessionById, updateChatSession } = await import('../db/chatSessions.js');
         const session = await getChatSessionById(sessionId);
-        
+
         if (session && session.ownerId === userId) {
-          // 更新会话：添加用户消息
           const userMessage = body.messages[body.messages.length - 1];
           if (userMessage && userMessage.role === 'user') {
-            const newMessages = [...session.messages, {
-              role: userMessage.role,
-              content: typeof userMessage.content === 'string' 
-                ? userMessage.content 
-                : JSON.stringify(userMessage.content),
-              timestamp: Date.now(),
-            }];
-            
-            await updateChatSession(sessionId, { 
+            const baseMsgs =
+              baseMessageCount !== undefined && baseMessageCount >= 0
+                ? session.messages.slice(0, baseMessageCount)
+                : session.messages;
+            const rawText =
+              userDisplayText !== undefined
+                ? userDisplayText
+                : typeof userMessage.content === 'string'
+                ? userMessage.content
+                : getContentString(userMessage.content);
+            const newMessages = [
+              ...baseMsgs,
+              {
+                role: userMessage.role,
+                content: rawText,
+                timestamp: Date.now(),
+                ...(userFiles && userFiles.length > 0 ? { files: userFiles } : {}),
+              },
+            ];
+
+            const updates: any = {
               messages: newMessages,
+              model: body.model,
               updatedAt: Date.now(),
-            });
-            
-            console.log(`[User Chat] Updated session ${sessionId} with user message`);
+            };
+            if (baseMsgs.length === 0 && rawText.trim() && (!session.title || session.title === '新对话')) {
+              updates.title = rawText.trim().slice(0, 32) + (rawText.trim().length > 32 ? '...' : '');
+            }
+
+            await updateChatSession(sessionId, updates);
           }
         }
       } catch (error) {
@@ -932,49 +953,67 @@ async function handleUserChatRequest(
   }
 
   // 思考模式：通过 body.thinking 控制是否启用思考（仅对非节点转发生效）
-  // 根据模型配置的 thinkingModelType 决定注入的参数
-  //   - openai:  reasoning_effort (low/medium/high) + max_completion_tokens
-  //   - deepseek: reasoning_effort (high/max)
-  //   - claude:   thinking.type + thinking.budget_tokens
-  //   - gemini:   thinking_config
-  //   - 其他:     thinking_mode header（通用代理兼容）
-  if (body.thinking && runtimeModel.forwardingMode !== 'node') {
-    const thinkingType = (runtimeModel as any).thinkingModelType || '';
-    const effort = (body as any).reasoningEffort || 'high';
+  // 根据模型配置的 thinkingModelType（或模型 ID 自动推断）决定注入的参数
+  if (body.thinking === false && runtimeModel.forwardingMode !== 'node') {
+    (body as any).thinking = { type: 'disabled' };
+  } else if (body.thinking && runtimeModel.forwardingMode !== 'node') {
+    const modelIdLower = (runtimeModel.id || body.model || '').toLowerCase();
+    const thinkingType =
+      (runtimeModel as any).thinkingModelType ||
+      (modelIdLower.includes('gemini')
+        ? 'gemini'
+        : modelIdLower.includes('claude')
+        ? 'claude'
+        : modelIdLower.includes('deepseek')
+        ? 'deepseek'
+        : /^(o1|o3|o4|gpt-5)/.test(modelIdLower)
+        ? 'openai'
+        : '');
+    const effort = String((body as any).reasoningEffort || 'medium');
     switch (thinkingType) {
-      case 'openai':
-        // OpenAI o1/o3: reasoning_effort (low/medium/high), max_completion_tokens
-        (body as any).reasoning_effort = effort;
-        // o1/o3 使用 max_completion_tokens 而非 max_tokens
+      case 'openai': {
+        const clamped = effort === 'low' || effort === 'medium' || effort === 'high' ? effort : 'medium';
+        (body as any).reasoning_effort = clamped;
         if ((body as any).max_tokens !== undefined) {
           (body as any).max_completion_tokens = (body as any).max_tokens;
           delete (body as any).max_tokens;
         }
         break;
-      case 'deepseek':
-        // DeepSeek V4: reasoning_effort (high/max)
-        (body as any).reasoning_effort = (effort === 'max' || effort === 'high') ? effort : 'high';
-        // DeepSeek V4 也支持 extra_body.thinking.type
-        // 保持 max_tokens 不变（V4 仍使用 max_tokens）
+      }
+      case 'deepseek': {
+        (body as any).reasoning_effort = effort === 'max' || effort === 'high' ? effort : 'high';
         break;
-      case 'claude':
-        // Anthropic Claude: thinking block with budget_tokens
-        const budgetTokens = (body as any).thinkingBudgetTokens || 4096;
+      }
+      case 'claude': {
+        const claudeBudgets: Record<string, number> = {
+          minimal: 2048,
+          low: 4096,
+          medium: 10240,
+          high: 20480,
+          max: 32768,
+        };
+        const budgetTokens = Number((body as any).thinkingBudgetTokens) || claudeBudgets[effort] || 10240;
         (body as any).thinking = { type: 'enabled', budget_tokens: budgetTokens };
-        // max_tokens 必须大于 budget_tokens
-        if (!(body as any).max_tokens || (body as any).max_tokens <= budgetTokens) {
+        if ((body as any).max_tokens !== undefined && (body as any).max_tokens <= budgetTokens) {
           (body as any).max_tokens = budgetTokens + 2048;
         }
         break;
-      case 'gemini':
-        // Gemini: thinking_config
-        (body as any).thinking_config = { type: 'ENABLED' };
+      }
+      case 'gemini': {
+        const geminiBudgets: Record<string, number> = {
+          minimal: 512,
+          low: 2048,
+          medium: 8192,
+          high: 24576,
+          max: 24576,
+        };
+        const budgetTokens = Number((body as any).thinkingBudgetTokens) || geminiBudgets[effort] || 8192;
+        (body as any).thinking = { type: 'enabled', budget_tokens: budgetTokens };
+        (body as any).thinking_config = { type: 'ENABLED', thinkingBudget: budgetTokens };
         break;
+      }
       default:
-        // 未设置 thinkingModelType 或未知类型：回退到通用代理模式
-        // 尝试 reasoning_effort（对 OpenAI 兼容代理有效）
-        (body as any).reasoning_effort = 'high';
-        // 同时添加 thinking_mode header（对中转代理有效）
+        (body as any).reasoning_effort = effort === 'low' || effort === 'medium' || effort === 'high' ? effort : 'high';
         runtimeModel = {
           ...runtimeModel,
           defaultHeaders: {
@@ -985,8 +1024,10 @@ async function handleUserChatRequest(
         break;
     }
   }
-  // 清理前端透传的临时字段
-  delete (body as any).thinking;
+  // 清理前端透传的临时字段（仅删除布尔值 thinking，保留结构化的 { type, budget_tokens }）
+  if (typeof (body as any).thinking === 'boolean') {
+    delete (body as any).thinking;
+  }
   delete (body as any).reasoningEffort;
   delete (body as any).thinkingBudgetTokens;
 
@@ -1001,16 +1042,17 @@ async function handleUserChatRequest(
           existingRun.stopByUser();
         }
 
-        const promptChars = (body.messages || [])
-          .map((m: Message) => getContentString(m.content).length)
+        const promptTokensEstimate = (body.messages || [])
+          .map((m: Message) => estimateServerTokens(getContentString(m.content)) + 4)
           .reduce((a: number, b: number) => a + b, 0);
-        const promptTokensEstimate = Math.ceil(promptChars / 3);
+        const requestedApiType = (body as any).apiType || 'openai-chat';
 
         const run = new ActiveChatRun({
           sessionId,
           userId,
           requestId,
           model: body.model,
+          apiType: requestedApiType,
           promptTokensEstimate,
         });
         activeRuns.set(sessionId, run);
@@ -1028,6 +1070,7 @@ async function handleUserChatRequest(
                 content: '',
                 timestamp: run.startedAt,
                 model: body.model,
+                apiType: requestedApiType,
                 _isStreaming: true,
               },
             ];
@@ -1065,7 +1108,12 @@ async function handleUserChatRequest(
                   requestedModel: body.model,
                   stream: true,
                 },
-                vRes
+                vRes,
+                (info) => {
+                  if (info.usage) {
+                    run.setUsage(info.usage);
+                  }
+                }
               );
               await run.finish('completed');
             }
@@ -1224,32 +1272,61 @@ async function handleUserChatRequest(
         }
       }
 
-      // 自动更新会话：添加AI回复
+      // 自动更新会话：添加AI回复与后端计算的指标
+      const nonStreamEndAt = Date.now();
       if (sessionId) {
         try {
           const session = await getChatSessionById(sessionId);
-          
+
           if (session && session.ownerId === userId) {
             if (finalResponse.choices && finalResponse.choices[0]?.message) {
               const aiMessage = finalResponse.choices[0].message;
+              const contentStr =
+                typeof aiMessage.content === 'string'
+                  ? aiMessage.content
+                  : JSON.stringify(aiMessage.content);
+              const reasoningStr = aiMessage.reasoning_content || '';
+              const estOut = estimateServerTokens(contentStr + reasoningStr);
+              const promptToks = finalResponse.usage?.prompt_tokens || 0;
+              const completionToks = finalResponse.usage?.completion_tokens || estOut;
+              const totalToks = finalResponse.usage?.total_tokens || promptToks + completionToks;
+              const lastUserTs = session.messages[session.messages.length - 1]?.timestamp || nonStreamEndAt;
+              const durationMs = Math.max(nonStreamEndAt - lastUserTs, 100);
+              const avgTokPerSec =
+                completionToks > 0 ? Number((completionToks / Math.max(durationMs / 1000, 0.15)).toFixed(1)) : undefined;
+
               const newMessage: any = {
                 role: aiMessage.role,
-                content: typeof aiMessage.content === 'string' 
-                  ? aiMessage.content 
-                  : JSON.stringify(aiMessage.content),
-                timestamp: Date.now(),
+                content: contentStr,
+                timestamp: nonStreamEndAt,
+                model: body.model,
+                apiType: (body as any).apiType || 'openai-chat',
+                tokensPerSecond: avgTokPerSec,
+                avgTokensPerSecond: avgTokPerSec,
+                contextTokens: totalToks,
+                durationMs,
+                usage: {
+                  prompt_tokens: promptToks,
+                  completion_tokens: completionToks,
+                  total_tokens: totalToks,
+                },
               };
-              if (aiMessage.reasoning_content) {
-                newMessage.reasoning_content = aiMessage.reasoning_content;
+              if (reasoningStr) {
+                newMessage.reasoning_content = reasoningStr;
               }
+              finalResponse.server_metrics = {
+                status: 'completed',
+                avgTokensPerSecond: avgTokPerSec,
+                contextTokens: totalToks,
+                durationMs,
+                usage: newMessage.usage,
+              };
+
               const newMessages = [...session.messages, newMessage];
-              
-              await updateChatSession(sessionId, { 
+              await updateChatSession(sessionId, {
                 messages: newMessages,
-                updatedAt: Date.now(),
+                updatedAt: nonStreamEndAt,
               });
-              
-              console.log(`[User Chat] Updated session ${sessionId} with AI response`);
             }
           }
         } catch (error) {

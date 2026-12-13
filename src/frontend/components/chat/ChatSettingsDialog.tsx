@@ -17,6 +17,8 @@ import {
   Box,
 } from '@mui/material';
 
+import type { ModelReasoningProfile } from '../../pages/chat/types';
+
 export interface ChatSessionParams {
   systemPrompt: string;
   temperature: number;
@@ -24,7 +26,7 @@ export interface ChatSessionParams {
   maxTokens: number;
   stream: boolean;
   thinking: boolean;
-  reasoningEffort: 'low' | 'medium' | 'high' | 'max';
+  reasoningEffort: 'minimal' | 'low' | 'medium' | 'high' | 'max';
   enableBuiltinTools: boolean;
 }
 
@@ -33,9 +35,10 @@ interface ChatSettingsDialogProps {
   onClose: () => void;
   params: ChatSessionParams;
   onChange: (next: ChatSessionParams) => void;
+  reasoningProfile?: ModelReasoningProfile;
 }
 
-export function ChatSettingsDialog({ open, onClose, params, onChange }: ChatSettingsDialogProps) {
+export function ChatSettingsDialog({ open, onClose, params, onChange, reasoningProfile }: ChatSettingsDialogProps) {
   const update = <K extends keyof ChatSessionParams>(key: K, value: ChatSessionParams[K]) => {
     onChange({ ...params, [key]: value });
   };
@@ -120,16 +123,21 @@ export function ChatSettingsDialog({ open, onClose, params, onChange }: ChatSett
 
           {params.thinking && (
             <FormControl fullWidth size="small">
-              <InputLabel>推理强度 (Reasoning Effort)</InputLabel>
+              <InputLabel>{reasoningProfile?.title || '推理强度 (Reasoning Effort)'}</InputLabel>
               <Select
-                label="推理强度 (Reasoning Effort)"
+                label={reasoningProfile?.title || '推理强度 (Reasoning Effort)'}
                 value={params.reasoningEffort}
                 onChange={(e) => update('reasoningEffort', e.target.value as ChatSessionParams['reasoningEffort'])}
               >
-                <MenuItem value="low">Low（快速）</MenuItem>
-                <MenuItem value="medium">Medium（均衡）</MenuItem>
-                <MenuItem value="high">High（深度）</MenuItem>
-                <MenuItem value="max">Max（极限）</MenuItem>
+                {(reasoningProfile?.options || [
+                  { value: 'low', label: 'Low（快速）' },
+                  { value: 'medium', label: 'Medium（均衡）' },
+                  { value: 'high', label: 'High（深度）' },
+                ]).map((opt) => (
+                  <MenuItem key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </MenuItem>
+                ))}
               </Select>
             </FormControl>
           )}

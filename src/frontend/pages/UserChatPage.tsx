@@ -65,6 +65,7 @@ import {
   MAX_FILE_SIZE_TEXT,
   isImageFile,
   isCodeFile,
+  getReasoningProfileForModel,
 } from './chat/types';
 
 export function UserChatPage() {
@@ -152,6 +153,26 @@ export function UserChatPage() {
   const currentModelObj = useMemo(
     () => models.find((m) => m.id === currentSession?.model) || models[0],
     [models, currentSession?.model]
+  );
+
+  const reasoningProfile = useMemo(
+    () => getReasoningProfileForModel(currentModelObj),
+    [currentModelObj]
+  );
+
+  // Normalize reasoningEffort whenever switching to a model with different supported tiers
+  useEffect(() => {
+    const supported = reasoningProfile.options.some((o) => o.value === sessionParams.reasoningEffort);
+    if (!supported) {
+      setSessionParams((prev) => ({ ...prev, reasoningEffort: reasoningProfile.defaultValue }));
+    }
+  }, [reasoningProfile, sessionParams.reasoningEffort]);
+
+  const activeReasoningOption = useMemo(
+    () =>
+      reasoningProfile.options.find((o) => o.value === sessionParams.reasoningEffort) ||
+      reasoningProfile.options[0],
+    [reasoningProfile, sessionParams.reasoningEffort]
   );
 
   const hasFileTree = Boolean(
@@ -704,6 +725,9 @@ export function UserChatPage() {
           enableBuiltinTools: sessionParams.enableBuiltinTools,
           thinking: sessionParams.thinking,
           reasoningEffort: sessionParams.reasoningEffort,
+          ...(sessionParams.thinking && activeReasoningOption?.budgetTokens
+            ? { thinkingBudgetTokens: activeReasoningOption.budgetTokens }
+            : {}),
         };
         if (sessionParams.maxTokens > 0) {
           reqBody.max_tokens = sessionParams.maxTokens;
@@ -1407,6 +1431,7 @@ export function UserChatPage() {
               thinking={sessionParams.thinking}
               onToggleThinking={() => handleUpdateParams({ ...sessionParams, thinking: !sessionParams.thinking })}
               reasoningEffort={sessionParams.reasoningEffort}
+              reasoningLabel={activeReasoningOption?.shortLabel}
               onOpenReasoningMenu={(anchor) => setReasoningAnchor(anchor)}
               enableBuiltinTools={sessionParams.enableBuiltinTools}
               onToggleBuiltinTools={() =>
@@ -1566,26 +1591,28 @@ export function UserChatPage() {
         ))}
       </Menu>
 
-      {/* Reasoning Effort Selector Menu */}
+      {/* Model-Specific Reasoning Effort Selector Menu */}
       <Menu
         anchorEl={reasoningAnchor}
         open={Boolean(reasoningAnchor)}
         onClose={() => setReasoningAnchor(null)}
-        PaperProps={{ sx: { minWidth: 180, borderRadius: 3 } }}
+        PaperProps={{ sx: { minWidth: 210, borderRadius: '12px' } }}
       >
-        {[
-          { value: 'low', label: 'Low（快速）' },
-          { value: 'medium', label: 'Medium（均衡）' },
-          { value: 'high', label: 'High（深度）' },
-          { value: 'max', label: 'Max（极限）' },
-        ].map((opt) => (
+        <Typography
+          variant="caption"
+          sx={{ px: 2, py: 0.75, display: 'block', color: 'text.secondary', fontWeight: 600 }}
+        >
+          {reasoningProfile.title}
+        </Typography>
+        <Divider />
+        {reasoningProfile.options.map((opt) => (
           <MenuItem
             key={opt.value}
             selected={opt.value === sessionParams.reasoningEffort}
             onClick={() => {
               handleUpdateParams({
                 ...sessionParams,
-                reasoningEffort: opt.value as ChatSessionParams['reasoningEffort'],
+                reasoningEffort: opt.value,
               });
               setReasoningAnchor(null);
             }}
@@ -1652,6 +1679,7 @@ export function UserChatPage() {
         onClose={() => setSettingsOpen(false)}
         params={sessionParams}
         onChange={handleUpdateParams}
+        reasoningProfile={reasoningProfile}
       />
 
       {/* Rename Session Dialog */}

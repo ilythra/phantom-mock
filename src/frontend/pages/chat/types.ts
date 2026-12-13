@@ -37,6 +37,12 @@ export type ChatMessage = {
   model?: string;
   apiType?: ApiType;
   tokensPerSecond?: number;
+  realtimeTokensPerSecond?: number;
+  avgTokensPerSecond?: number;
+  thinkingDurationMs?: number;
+  isThinking?: boolean;
+  durationMs?: number;
+  ttftMs?: number;
   contextTokens?: number;
   usage?: {
     prompt_tokens: number;
@@ -53,6 +59,99 @@ export type ChatMessage = {
 
 export type ApiType = 'openai-chat' | 'openai-responses' | 'anthropic-messages' | 'gemini';
 
+export type ReasoningEffort = 'minimal' | 'low' | 'medium' | 'high' | 'max';
+
+export interface ReasoningEffortOption {
+  value: ReasoningEffort;
+  label: string;
+  shortLabel: string;
+  budgetTokens?: number;
+}
+
+export interface ModelReasoningProfile {
+  family: 'gemini' | 'openai' | 'deepseek' | 'claude' | 'generic';
+  title: string;
+  defaultValue: ReasoningEffort;
+  options: ReasoningEffortOption[];
+}
+
+export function getReasoningProfileForModel(model?: {
+  id?: string;
+  thinkingModelType?: string;
+}): ModelReasoningProfile {
+  const explicit = model?.thinkingModelType;
+  const id = (model?.id || '').toLowerCase();
+  const family: ModelReasoningProfile['family'] =
+    explicit === 'gemini' || (!explicit && id.includes('gemini'))
+      ? 'gemini'
+      : explicit === 'claude' || (!explicit && id.includes('claude'))
+      ? 'claude'
+      : explicit === 'deepseek' || (!explicit && id.includes('deepseek'))
+      ? 'deepseek'
+      : explicit === 'openai' || (!explicit && /^(o1|o3|o4|gpt-5)/.test(id))
+      ? 'openai'
+      : 'generic';
+
+  switch (family) {
+    case 'gemini':
+      return {
+        family,
+        title: 'Gemini 思考档位',
+        defaultValue: 'medium',
+        options: [
+          { value: 'minimal', label: 'Minimal（极简 · 512）', shortLabel: 'Minimal', budgetTokens: 512 },
+          { value: 'low', label: 'Low（轻量 · 2K）', shortLabel: 'Low', budgetTokens: 2048 },
+          { value: 'medium', label: 'Medium（均衡 · 8K）', shortLabel: 'Medium', budgetTokens: 8192 },
+          { value: 'high', label: 'High（深度 · 24K）', shortLabel: 'High', budgetTokens: 24576 },
+        ],
+      };
+    case 'claude':
+      return {
+        family,
+        title: 'Claude 思考预算',
+        defaultValue: 'medium',
+        options: [
+          { value: 'low', label: '4K tokens（轻量）', shortLabel: '4K', budgetTokens: 4096 },
+          { value: 'medium', label: '10K tokens（均衡）', shortLabel: '10K', budgetTokens: 10240 },
+          { value: 'high', label: '20K tokens（深度）', shortLabel: '20K', budgetTokens: 20480 },
+          { value: 'max', label: '32K tokens（极限）', shortLabel: '32K', budgetTokens: 32768 },
+        ],
+      };
+    case 'deepseek':
+      return {
+        family,
+        title: 'DeepSeek 思考档位',
+        defaultValue: 'high',
+        options: [
+          { value: 'high', label: 'High（标准思考）', shortLabel: 'High' },
+          { value: 'max', label: 'Max（深度思考）', shortLabel: 'Max' },
+        ],
+      };
+    case 'openai':
+      return {
+        family,
+        title: 'OpenAI 推理档位',
+        defaultValue: 'medium',
+        options: [
+          { value: 'low', label: 'Low（快速）', shortLabel: 'Low' },
+          { value: 'medium', label: 'Medium（均衡）', shortLabel: 'Medium' },
+          { value: 'high', label: 'High（深度）', shortLabel: 'High' },
+        ],
+      };
+    default:
+      return {
+        family: 'generic',
+        title: '通用思考档位',
+        defaultValue: 'medium',
+        options: [
+          { value: 'low', label: 'Low（轻量）', shortLabel: 'Low' },
+          { value: 'medium', label: 'Medium（均衡）', shortLabel: 'Medium' },
+          { value: 'high', label: 'High（深度）', shortLabel: 'High' },
+        ],
+      };
+  }
+}
+
 export type ChatSession = {
   id: string;
   title: string;
@@ -67,7 +166,7 @@ export type ChatSession = {
   isPublic?: boolean;
   ownerId?: string;
   thinking?: boolean;
-  reasoningEffort?: 'low' | 'medium' | 'high' | 'max';
+  reasoningEffort?: ReasoningEffort;
   thinkingBudgetTokens?: number;
   temperature?: number;
   topP?: number;

@@ -49,7 +49,8 @@ interface ChatComposerProps {
   onToggleStream: () => void;
   thinking: boolean;
   onToggleThinking: () => void;
-  reasoningEffort: 'low' | 'medium' | 'high' | 'max';
+  reasoningEffort: string;
+  reasoningLabel?: string;
   onOpenReasoningMenu: (anchor: HTMLElement) => void;
   enableBuiltinTools: boolean;
   onToggleBuiltinTools: () => void;
@@ -80,6 +81,7 @@ export function ChatComposer({
   thinking,
   onToggleThinking,
   reasoningEffort,
+  reasoningLabel,
   onOpenReasoningMenu,
   enableBuiltinTools,
   onToggleBuiltinTools,
@@ -292,7 +294,7 @@ export function ChatComposer({
                     textTransform: 'capitalize',
                   }}
                 >
-                  {reasoningEffort}
+                  {reasoningLabel || reasoningEffort}
                   <ChevronDown size={11} style={{ marginLeft: 2 }} />
                 </Button>
               </Tooltip>
