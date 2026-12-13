@@ -191,7 +191,7 @@ const CodeBlock = memo(function CodeBlock({ className, children }: { className?:
     <Box
       sx={{
         my: 1.5,
-        borderRadius: 3,
+        borderRadius: '12px',
         overflow: 'hidden',
         border: `1px solid ${theme.palette.outlineVariant}`,
         bgcolor: theme.palette.surfaceContainer,
@@ -326,7 +326,7 @@ export const MarkdownContent = memo(function MarkdownContent({ content }: { cont
             sx={{
               overflowX: 'auto',
               my: 1.5,
-              borderRadius: 3,
+              borderRadius: '12px',
               border: `1px solid ${theme.palette.outlineVariant}`,
             }}
           >
@@ -448,7 +448,7 @@ const ReasoningBlock = memo(function ReasoningBlock({
     <Box
       sx={{
         mb: 1.5,
-        borderRadius: 3.5,
+        borderRadius: '12px',
         overflow: 'hidden',
         bgcolor: theme.palette.surfaceContainerLow,
         border: `1px solid ${theme.palette.outlineVariant}`,
@@ -567,7 +567,7 @@ const ToolCallBlock = memo(function ToolCallBlock({ toolCalls }: { toolCalls: To
         mb: 1.5,
         px: 1.5,
         py: 1.1,
-        borderRadius: 3.5,
+        borderRadius: '12px',
         bgcolor: theme.palette.surfaceContainerLow,
         border: `1px solid ${theme.palette.outlineVariant}`,
         width: showAll ? '100%' : 'fit-content',
@@ -1130,7 +1130,7 @@ export const MessageBubble = memo(function MessageBubble({
                   PaperProps={{
                     sx: {
                       p: 2,
-                      borderRadius: 3.5,
+                      borderRadius: '14px',
                       minWidth: 260,
                       maxWidth: 320,
                       bgcolor: theme.palette.surfaceContainerHigh,
