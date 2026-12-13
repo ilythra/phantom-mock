@@ -95,8 +95,8 @@ export interface IRGenerationParams {
   frequency_penalty?: number;
   seed?: number;
   response_format?: unknown;
-  /** Anthropic thinking / reasoning 参数 */
-  thinking?: { type?: string; budget_tokens?: number };
+  /** Anthropic / Gemini / OpenAI thinking & reasoning 参数 */
+  thinking?: { type?: string; budget_tokens?: number; effort?: string };
   /** 透传的额外参数 */
   extra?: Record<string, unknown>;
 }

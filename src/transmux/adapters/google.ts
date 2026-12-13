@@ -139,6 +139,7 @@ function extractPartsText(parts: any[]): string {
 const GEMINI_UNSUPPORTED_SCHEMA_KEYS = new Set([
   '$schema',
   '$defs',
+  '$comment',
   'definitions',
   '$ref',
   '$id',
@@ -154,6 +155,15 @@ const GEMINI_UNSUPPORTED_SCHEMA_KEYS = new Set([
   'exclusiveMaximum',
   'multipleOf',
   'strict',
+  'not',
+  'if',
+  'then',
+  'else',
+  'dependentRequired',
+  'prefixItems',
+  'readOnly',
+  'writeOnly',
+  'deprecated',
 ]);
 
 function sanitizeGeminiSchema(schema: any): any {
@@ -173,20 +183,77 @@ function sanitizeGeminiSchema(schema: any): any {
     return sanitizeGeminiSchema(merged);
   }
 
+  // Resolve effective type first so we know how to sanitize `enum`
+  let resolvedType: string | undefined;
+  let nullableFromType = false;
+  if (Array.isArray(schema.type)) {
+    resolvedType = String(schema.type.find((t: any) => t !== 'null') || 'string');
+    nullableFromType = schema.type.includes('null');
+  } else if (typeof schema.type === 'string') {
+    resolvedType = schema.type;
+  }
+
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(schema)) {
     if (GEMINI_UNSUPPORTED_SCHEMA_KEYS.has(k)) continue;
-    if (k === 'type' && Array.isArray(v)) {
-      const nonNullType = v.find((t) => t !== 'null') || 'string';
-      out.type = nonNullType;
-      if (v.includes('null')) out.nullable = true;
+    if (k === 'type') {
+      if (resolvedType) out.type = resolvedType;
+      if (nullableFromType) out.nullable = true;
       continue;
     }
     if (k === 'format' && v !== 'enum' && v !== 'date-time') {
       continue;
     }
+    if (k === 'enum' && Array.isArray(v)) {
+      const hasNull = v.some((item) => item === null);
+      if (hasNull) out.nullable = true;
+      const nonNullValues = v.filter((item) => item !== null && item !== undefined);
+      const lowerType = (resolvedType || '').toLowerCase();
+      if (!lowerType || lowerType === 'string') {
+        // Vertex AI / Gemini Schema.enum is `repeated string` — every value MUST be TYPE_STRING
+        if (nonNullValues.length > 0) {
+          out.type = resolvedType || 'string';
+          out.enum = nonNullValues.map((item) => String(item));
+        }
+      } else if (nonNullValues.length > 0 && lowerType !== 'boolean') {
+        // Non-string enums (e.g. integer/number) are rejected by Vertex AI Protobuf; preserve hint in description
+        const hint = `Allowed values: ${nonNullValues.join(', ')}`;
+        out.description = out.description ? `${out.description} (${hint})` : hint;
+      }
+      continue;
+    }
     out[k] = sanitizeGeminiSchema(v);
   }
+
+  // Preserve description hint if description came after enum in key order
+  if (
+    Array.isArray(schema.enum) &&
+    resolvedType &&
+    !['string', 'boolean'].includes(resolvedType.toLowerCase()) &&
+    typeof schema.description === 'string'
+  ) {
+    const nonNullValues = schema.enum.filter((item: any) => item !== null && item !== undefined);
+    if (nonNullValues.length > 0) {
+      const hint = `Allowed values: ${nonNullValues.join(', ')}`;
+      out.description = schema.description.includes(hint)
+        ? schema.description
+        : `${schema.description} (${hint})`;
+    }
+  }
+
+  // Ensure `required` only references existing keys in `properties`
+  if (Array.isArray(out.required) && out.properties && typeof out.properties === 'object') {
+    const propKeys = new Set(Object.keys(out.properties as Record<string, unknown>));
+    const filteredReq = (out.required as unknown[]).filter(
+      (r): r is string => typeof r === 'string' && propKeys.has(r)
+    );
+    if (filteredReq.length > 0) {
+      out.required = filteredReq;
+    } else {
+      delete out.required;
+    }
+  }
+
   return out;
 }
 
@@ -236,24 +303,65 @@ function toGoogleRequest(ir: IRRequest): any {
           parts.push({ functionResponse: { name: resolvedName, response: responseObj } });
         }
       }
-      return { role, parts };
+      return { role, parts, isToolResult: m.role === 'tool' };
     })
     .filter(c => c.parts.length > 0);
 
   // Merge consecutive turns with the same role (e.g. multiple OpenAI `role: "tool"` messages
-  // after a multi-tool assistant turn MUST be combined into a single `user` turn for Gemini/Vertex)
-  const contents: Array<{ role: string; parts: any[] }> = [];
+  // after a multi-tool assistant turn MUST be combined into a single `user` turn for Gemini/Vertex).
+  // However, NEVER merge a `functionResponse` turn with a regular `user` text/image turn:
+  // Vertex AI (e.g. gemini-4-hydrogen) rejects `[functionResponse, text]` in the same `user` turn
+  // with `Requests ending with a model turn are not supported.`. Separate them with a `model` ack.
+  const contents: Array<{ role: string; parts: any[]; isToolResult?: boolean }> = [];
   for (const c of rawContents) {
     const prev = contents[contents.length - 1];
     if (prev && prev.role === c.role) {
-      prev.parts.push(...c.parts);
+      if (Boolean(prev.isToolResult) === Boolean(c.isToolResult)) {
+        prev.parts.push(...c.parts);
+      } else {
+        if (c.role === 'user') {
+          contents.push({ role: 'model', parts: [{ text: 'OK.' }] });
+        }
+        contents.push(c);
+      }
     } else {
       contents.push(c);
     }
   }
 
-  // Gemini / Vertex AI strictly rejects requests whose `contents` is empty or ends with a `model` turn
-  // (e.g. assistant prefill/continuation, or a trailing user turn whose parts were empty).
+  // Gemini / Vertex AI strictly requires:
+  // 1. Every `model` turn containing `functionCall` parts MUST be immediately followed by a `user` turn
+  //    with the exact same number of `functionResponse` parts.
+  // 2. `contents` MUST NOT be empty and MUST NOT end with a `model` turn.
+  for (let i = 0; i < contents.length; i++) {
+    const turn = contents[i];
+    if (turn.role !== 'model') continue;
+    const fcParts = turn.parts.filter((p: any) => p?.functionCall?.name);
+    if (fcParts.length === 0) continue;
+
+    const next = contents[i + 1];
+    if (!next || next.role !== 'user') {
+      const syntheticResponses = fcParts.map((p: any) => ({
+        functionResponse: {
+          name: p.functionCall.name,
+          response: { error: 'Tool call was interrupted or no result was provided.' },
+        },
+      }));
+      contents.splice(i + 1, 0, { role: 'user', parts: syntheticResponses });
+    } else {
+      const frCount = next.parts.filter((p: any) => p?.functionResponse).length;
+      if (frCount < fcParts.length) {
+        const missing = fcParts.slice(frCount).map((p: any) => ({
+          functionResponse: {
+            name: p.functionCall.name,
+            response: { error: 'Tool call was interrupted or no result was provided.' },
+          },
+        }));
+        next.parts.unshift(...missing);
+      }
+    }
+  }
+
   if (contents.length === 0) {
     contents.push({ role: 'user', parts: [{ text: 'Hello.' }] });
   } else if (contents[contents.length - 1].role === 'model') {
@@ -269,7 +377,7 @@ function toGoogleRequest(ir: IRRequest): any {
       body.systemInstruction = { parts: sysParts };
     }
   }
-  body.contents = contents;
+  body.contents = contents.map(({ role, parts }) => ({ role, parts }));
 
   const gc: Record<string, unknown> = {};
   if (ir.params.temperature !== undefined) gc.temperature = ir.params.temperature;
@@ -281,12 +389,41 @@ function toGoogleRequest(ir: IRRequest): any {
   if (ir.params.response_format !== undefined) {
     gc.responseMimeType = (ir.params.response_format as any)?.type === 'json_object' ? 'application/json' : 'text/plain';
   }
-  const isThinkingModel = /gemini-(2\.5|3|4)|thinking/i.test(ir.forwardModel || ir.model || '');
+  const targetModelName = ir.forwardModel || ir.model || '';
+  const isThinkingModel = /gemini-(2\.5|3|4)|thinking/i.test(targetModelName);
+  const usesThinkingLevel = /gemini-(3|4)/i.test(targetModelName);
+
+  const resolveGeminiThinkingLevel = (effort?: string, budget?: number): string | undefined => {
+    if (effort) {
+      const e = effort.toLowerCase();
+      if (e === 'minimal') return 'MINIMAL';
+      if (e === 'low') return 'LOW';
+      if (e === 'medium') return 'MEDIUM';
+      if (e === 'high') return 'HIGH';
+      if (e === 'xhigh' || e === 'max') return 'XHIGH';
+    }
+    if (budget && budget > 0) {
+      if (budget <= 1024) return 'MINIMAL';
+      if (budget <= 4096) return 'LOW';
+      if (budget <= 12288) return 'MEDIUM';
+      return 'HIGH';
+    }
+    return undefined;
+  };
+
   if (ir.params.thinking?.type === 'enabled') {
-    gc.thinkingConfig = {
-      includeThoughts: true,
-      ...(ir.params.thinking.budget_tokens ? { thinkingBudget: ir.params.thinking.budget_tokens } : {}),
-    };
+    if (usesThinkingLevel) {
+      const level = resolveGeminiThinkingLevel(ir.params.thinking.effort, ir.params.thinking.budget_tokens);
+      gc.thinkingConfig = {
+        includeThoughts: true,
+        ...(level ? { thinkingLevel: level } : {}),
+      };
+    } else {
+      gc.thinkingConfig = {
+        includeThoughts: true,
+        ...(ir.params.thinking.budget_tokens ? { thinkingBudget: ir.params.thinking.budget_tokens } : {}),
+      };
+    }
   } else if (ir.params.thinking?.type !== 'disabled' && isThinkingModel) {
     gc.thinkingConfig = { includeThoughts: true };
   }

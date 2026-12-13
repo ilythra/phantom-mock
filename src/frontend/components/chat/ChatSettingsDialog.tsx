@@ -26,7 +26,7 @@ export interface ChatSessionParams {
   maxTokens: number;
   stream: boolean;
   thinking: boolean;
-  reasoningEffort: 'minimal' | 'low' | 'medium' | 'high' | 'max';
+  reasoningEffort: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   enableBuiltinTools: boolean;
 }
 

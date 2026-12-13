@@ -904,16 +904,30 @@ export const openaiAdapter: TransmuxAdapter = {
     if (body?.frequency_penalty !== undefined) params.frequency_penalty = body.frequency_penalty;
     if (body?.seed !== undefined) params.seed = body.seed;
     if (body?.response_format !== undefined) params.response_format = body.response_format;
-    const effort = body?.reasoning_effort || body?.reasoningEffort || body?.reasoning?.effort;
-    const effortBudgetMap: Record<string, number> = { low: 2048, medium: 8192, high: 16384, max: 24576 };
-    if (body?.thinking === false || body?.thinking?.type === 'disabled') {
+    const effortRaw =
+      body?.reasoning_effort ||
+      body?.reasoningEffort ||
+      body?.reasoning?.effort ||
+      body?.thinking?.effort ||
+      body?.thinking?.level ||
+      body?.thinking_config?.thinkingLevel;
+    const effort = typeof effortRaw === 'string' ? effortRaw.toLowerCase() : undefined;
+    const effortBudgetMap: Record<string, number> = {
+      minimal: 512,
+      low: 2048,
+      medium: 8192,
+      high: 16384,
+      xhigh: 24576,
+      max: 32768,
+    };
+    if (body?.thinking === false || body?.thinking?.type === 'disabled' || effort === 'none') {
       params.thinking = { type: 'disabled' };
     } else if (body?.thinking === true || effort || body?.thinkingBudgetTokens || body?.thinking?.type === 'enabled') {
-      const budget =
-        Number(body?.thinkingBudgetTokens || body?.thinking?.budget_tokens) ||
-        (typeof effort === 'string' ? effortBudgetMap[effort.toLowerCase()] : undefined);
+      const explicitBudget = Number(body?.thinkingBudgetTokens || body?.thinking?.budget_tokens) || undefined;
+      const budget = explicitBudget || (effort ? effortBudgetMap[effort] : undefined);
       params.thinking = {
         type: 'enabled',
+        ...(effort ? { effort } : {}),
         ...(budget ? { budget_tokens: budget } : {}),
       };
     }

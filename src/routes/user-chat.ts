@@ -964,64 +964,85 @@ async function handleUserChatRequest(
         ? 'gemini'
         : modelIdLower.includes('claude')
         ? 'claude'
+        : modelIdLower.includes('grok')
+        ? 'grok'
         : modelIdLower.includes('deepseek')
         ? 'deepseek'
-        : /^(o1|o3|o4|gpt-5)/.test(modelIdLower)
+        : /^(o1|o3|o4|gpt-5|gpt-4)/.test(modelIdLower)
         ? 'openai'
         : '');
-    const effort = String((body as any).reasoningEffort || 'medium');
-    switch (thinkingType) {
-      case 'openai': {
-        const clamped = effort === 'low' || effort === 'medium' || effort === 'high' ? effort : 'medium';
-        (body as any).reasoning_effort = clamped;
-        if ((body as any).max_tokens !== undefined) {
-          (body as any).max_completion_tokens = (body as any).max_tokens;
-          delete (body as any).max_tokens;
+    const effort = String((body as any).reasoningEffort || 'medium').toLowerCase();
+    if (effort === 'none') {
+      (body as any).thinking = { type: 'disabled' };
+      if (thinkingType === 'openai' || thinkingType === 'grok') {
+        (body as any).reasoning_effort = 'none';
+      }
+    } else {
+      switch (thinkingType) {
+        case 'openai': {
+          const valid = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+          (body as any).reasoning_effort = valid.includes(effort) ? effort : 'medium';
+          if ((body as any).max_tokens !== undefined) {
+            (body as any).max_completion_tokens = (body as any).max_tokens;
+            delete (body as any).max_tokens;
+          }
+          break;
         }
-        break;
-      }
-      case 'deepseek': {
-        (body as any).reasoning_effort = effort === 'max' || effort === 'high' ? effort : 'high';
-        break;
-      }
-      case 'claude': {
-        const claudeBudgets: Record<string, number> = {
-          minimal: 2048,
-          low: 4096,
-          medium: 10240,
-          high: 20480,
-          max: 32768,
-        };
-        const budgetTokens = Number((body as any).thinkingBudgetTokens) || claudeBudgets[effort] || 10240;
-        (body as any).thinking = { type: 'enabled', budget_tokens: budgetTokens };
-        if ((body as any).max_tokens !== undefined && (body as any).max_tokens <= budgetTokens) {
-          (body as any).max_tokens = budgetTokens + 2048;
+        case 'grok': {
+          const valid = ['low', 'medium', 'high', 'xhigh'];
+          (body as any).reasoning_effort = valid.includes(effort) ? effort : 'medium';
+          break;
         }
-        break;
+        case 'deepseek': {
+          (body as any).reasoning_effort = effort === 'max' || effort === 'high' ? effort : 'high';
+          break;
+        }
+        case 'claude': {
+          const claudeBudgets: Record<string, number> = {
+            low: 4096,
+            medium: 10240,
+            high: 20480,
+            xhigh: 28672,
+            max: 32768,
+          };
+          const budgetTokens = Number((body as any).thinkingBudgetTokens) || claudeBudgets[effort] || 10240;
+          (body as any).thinking = { type: 'enabled', effort, budget_tokens: budgetTokens };
+          if ((body as any).max_tokens !== undefined && (body as any).max_tokens <= budgetTokens) {
+            (body as any).max_tokens = budgetTokens + 2048;
+          }
+          break;
+        }
+        case 'gemini': {
+          const isGeminiLevelModel = /gemini-(3|4)/i.test(modelIdLower);
+          if (isGeminiLevelModel) {
+            // Gemini 3 / 4 使用 thinkingLevel（禁止传 thinkingBudget）
+            const level = ['minimal', 'low', 'medium', 'high', 'xhigh'].includes(effort) ? effort : 'medium';
+            (body as any).thinking = { type: 'enabled', effort: level };
+          } else {
+            // Gemini 2.5 使用 thinkingBudget
+            const geminiBudgets: Record<string, number> = {
+              minimal: 512,
+              low: 2048,
+              medium: 8192,
+              high: 24576,
+              xhigh: 24576,
+            };
+            const budgetTokens = Number((body as any).thinkingBudgetTokens) || geminiBudgets[effort] || 8192;
+            (body as any).thinking = { type: 'enabled', effort, budget_tokens: budgetTokens };
+          }
+          break;
+        }
+        default:
+          (body as any).reasoning_effort = effort;
+          runtimeModel = {
+            ...runtimeModel,
+            defaultHeaders: {
+              ...(runtimeModel.defaultHeaders || {}),
+              'thinking_mode': 'true',
+            },
+          };
+          break;
       }
-      case 'gemini': {
-        const geminiBudgets: Record<string, number> = {
-          minimal: 512,
-          low: 2048,
-          medium: 8192,
-          high: 24576,
-          max: 24576,
-        };
-        const budgetTokens = Number((body as any).thinkingBudgetTokens) || geminiBudgets[effort] || 8192;
-        (body as any).thinking = { type: 'enabled', budget_tokens: budgetTokens };
-        (body as any).thinking_config = { type: 'ENABLED', thinkingBudget: budgetTokens };
-        break;
-      }
-      default:
-        (body as any).reasoning_effort = effort === 'low' || effort === 'medium' || effort === 'high' ? effort : 'high';
-        runtimeModel = {
-          ...runtimeModel,
-          defaultHeaders: {
-            ...(runtimeModel.defaultHeaders || {}),
-            'thinking_mode': 'true',
-          },
-        };
-        break;
     }
   }
   // 清理前端透传的临时字段（仅删除布尔值 thinking，保留结构化的 { type, budget_tokens }）

@@ -59,7 +59,7 @@ export type ChatMessage = {
 
 export type ApiType = 'openai-chat' | 'openai-responses' | 'anthropic-messages' | 'gemini';
 
-export type ReasoningEffort = 'minimal' | 'low' | 'medium' | 'high' | 'max';
+export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 export interface ReasoningEffortOption {
   value: ReasoningEffort;
@@ -69,7 +69,7 @@ export interface ReasoningEffortOption {
 }
 
 export interface ModelReasoningProfile {
-  family: 'gemini' | 'openai' | 'deepseek' | 'claude' | 'generic';
+  family: 'gemini' | 'openai' | 'grok' | 'deepseek' | 'claude' | 'generic';
   title: string;
   defaultValue: ReasoningEffort;
   options: ReasoningEffortOption[];
@@ -86,9 +86,11 @@ export function getReasoningProfileForModel(model?: {
       ? 'gemini'
       : explicit === 'claude' || (!explicit && id.includes('claude'))
       ? 'claude'
+      : id.includes('grok')
+      ? 'grok'
       : explicit === 'deepseek' || (!explicit && id.includes('deepseek'))
       ? 'deepseek'
-      : explicit === 'openai' || (!explicit && /^(o1|o3|o4|gpt-5)/.test(id))
+      : explicit === 'openai' || (!explicit && /^(o1|o3|o4|gpt-)/.test(id))
       ? 'openai'
       : 'generic';
 
@@ -96,25 +98,55 @@ export function getReasoningProfileForModel(model?: {
     case 'gemini':
       return {
         family,
-        title: 'Gemini 思考档位',
+        title: 'Google Gemini 思考档位',
         defaultValue: 'medium',
         options: [
-          { value: 'minimal', label: 'Minimal（极简 · 512）', shortLabel: 'Minimal', budgetTokens: 512 },
-          { value: 'low', label: 'Low（轻量 · 2K）', shortLabel: 'Low', budgetTokens: 2048 },
-          { value: 'medium', label: 'Medium（均衡 · 8K）', shortLabel: 'Medium', budgetTokens: 8192 },
-          { value: 'high', label: 'High（深度 · 24K）', shortLabel: 'High', budgetTokens: 24576 },
+          { value: 'minimal', label: 'Minimal（极简）', shortLabel: 'Minimal' },
+          { value: 'low', label: 'Low（轻量）', shortLabel: 'Low' },
+          { value: 'medium', label: 'Medium（均衡）', shortLabel: 'Medium' },
+          { value: 'high', label: 'High（深度）', shortLabel: 'High' },
+          { value: 'xhigh', label: 'XHigh（最高）', shortLabel: 'XHigh' },
+        ],
+      };
+    case 'openai':
+      return {
+        family,
+        title: 'OpenAI GPT 思考档位',
+        defaultValue: 'medium',
+        options: [
+          { value: 'none', label: 'None（关闭）', shortLabel: 'None' },
+          { value: 'minimal', label: 'Minimal（极简）', shortLabel: 'Minimal' },
+          { value: 'low', label: 'Low（轻量）', shortLabel: 'Low' },
+          { value: 'medium', label: 'Medium（均衡）', shortLabel: 'Medium' },
+          { value: 'high', label: 'High（深度）', shortLabel: 'High' },
+          { value: 'xhigh', label: 'XHigh（超深）', shortLabel: 'XHigh' },
+          { value: 'max', label: 'Max（最高）', shortLabel: 'Max' },
+        ],
+      };
+    case 'grok':
+      return {
+        family,
+        title: 'xAI Grok 思考档位',
+        defaultValue: 'medium',
+        options: [
+          { value: 'none', label: 'None（关闭）', shortLabel: 'None' },
+          { value: 'low', label: 'Low（轻量）', shortLabel: 'Low' },
+          { value: 'medium', label: 'Medium（均衡）', shortLabel: 'Medium' },
+          { value: 'high', label: 'High（深度）', shortLabel: 'High' },
+          { value: 'xhigh', label: 'XHigh（最高）', shortLabel: 'XHigh' },
         ],
       };
     case 'claude':
       return {
         family,
-        title: 'Claude 思考预算',
+        title: 'Anthropic Claude 思考档位',
         defaultValue: 'medium',
         options: [
-          { value: 'low', label: '4K tokens（轻量）', shortLabel: '4K', budgetTokens: 4096 },
-          { value: 'medium', label: '10K tokens（均衡）', shortLabel: '10K', budgetTokens: 10240 },
-          { value: 'high', label: '20K tokens（深度）', shortLabel: '20K', budgetTokens: 20480 },
-          { value: 'max', label: '32K tokens（极限）', shortLabel: '32K', budgetTokens: 32768 },
+          { value: 'low', label: 'Low（4K tokens）', shortLabel: 'Low', budgetTokens: 4096 },
+          { value: 'medium', label: 'Medium（10K tokens）', shortLabel: 'Medium', budgetTokens: 10240 },
+          { value: 'high', label: 'High（20K tokens）', shortLabel: 'High', budgetTokens: 20480 },
+          { value: 'xhigh', label: 'XHigh（28K tokens）', shortLabel: 'XHigh', budgetTokens: 28672 },
+          { value: 'max', label: 'Max（32K tokens）', shortLabel: 'Max', budgetTokens: 32768 },
         ],
       };
     case 'deepseek':
@@ -127,21 +159,10 @@ export function getReasoningProfileForModel(model?: {
           { value: 'max', label: 'Max（深度思考）', shortLabel: 'Max' },
         ],
       };
-    case 'openai':
-      return {
-        family,
-        title: 'OpenAI 推理档位',
-        defaultValue: 'medium',
-        options: [
-          { value: 'low', label: 'Low（快速）', shortLabel: 'Low' },
-          { value: 'medium', label: 'Medium（均衡）', shortLabel: 'Medium' },
-          { value: 'high', label: 'High（深度）', shortLabel: 'High' },
-        ],
-      };
     default:
       return {
         family: 'generic',
-        title: '通用思考档位',
+        title: '思考档位',
         defaultValue: 'medium',
         options: [
           { value: 'low', label: 'Low（轻量）', shortLabel: 'Low' },
