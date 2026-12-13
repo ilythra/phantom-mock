@@ -12,6 +12,9 @@ import {
   Fade,
   Collapse,
   Stack,
+  Popover,
+  LinearProgress,
+  Divider,
 } from '@mui/material';
 import {
   Trash2,
@@ -29,6 +32,10 @@ import {
   Zap,
   Layers,
   GitFork,
+  Repeat,
+  FileDown,
+  Maximize2,
+  Minimize2,
 } from 'lucide-react';
 import { ModelIcon } from '../../components/ModelIcon';
 import ReactMarkdown from 'react-markdown';
@@ -249,8 +256,26 @@ const InlineCode = memo(function InlineCode({ children }: { children: React.Reac
 
 // ==================== Markdown Content ====================
 
+// Normalize CJK bold markers like `**“文本”**` outside fenced/inline code blocks so CommonMark renders them as bold
+function normalizeCjkBold(md: string): string {
+  if (!md || !md.includes('**')) return md;
+  const parts = md.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+  return parts
+    .map((part, i) => {
+      if (i % 2 === 1) return part; // inside code
+      return part.replace(/\*\*([^*\n]+?)\*\*/g, (match, inner: string) => {
+        const trimmed = inner.trim();
+        if (!trimmed) return match;
+        return `**${trimmed}**`;
+      }).replace(/([\u4e00-\u9fff])\*\*([“‘（《【「『])/g, '$1 **$2')
+        .replace(/([”’）》】」』])\*\*([\u4e00-\u9fff])/g, '$1** $2');
+    })
+    .join('');
+}
+
 export const MarkdownContent = memo(function MarkdownContent({ content }: { content: string }) {
   const theme = useTheme();
+  const normalized = useMemo(() => normalizeCjkBold(content), [content]);
   const components = useMemo(
     () => ({
       code({ className, children, ...props }: any) {
@@ -262,10 +287,25 @@ export const MarkdownContent = memo(function MarkdownContent({ content }: { cont
       },
       p({ children }: any) {
         return (
-          <Typography component="p" sx={{ my: 0.75, lineHeight: 1.65, fontSize: '0.9375rem' }}>
+          <Typography component="p" sx={{ my: 0.85, lineHeight: 1.7, fontSize: '0.9375rem', color: 'text.primary' }}>
             {children}
           </Typography>
         );
+      },
+      h1({ children }: any) {
+        return <Typography variant="h5" sx={{ mt: 2, mb: 1, fontWeight: 700, fontSize: '1.3rem' }}>{children}</Typography>;
+      },
+      h2({ children }: any) {
+        return <Typography variant="h6" sx={{ mt: 1.75, mb: 0.75, fontWeight: 700, fontSize: '1.12rem' }}>{children}</Typography>;
+      },
+      h3({ children }: any) {
+        return <Typography variant="subtitle1" sx={{ mt: 1.5, mb: 0.5, fontWeight: 700, fontSize: '1rem' }}>{children}</Typography>;
+      },
+      ul({ children }: any) {
+        return <Box component="ul" sx={{ my: 0.75, pl: 2.75, '& li': { my: 0.35, lineHeight: 1.65 } }}>{children}</Box>;
+      },
+      ol({ children }: any) {
+        return <Box component="ol" sx={{ my: 0.75, pl: 2.75, '& li': { my: 0.35, lineHeight: 1.65 } }}>{children}</Box>;
       },
       a({ href, children }: any) {
         return (
@@ -286,7 +326,7 @@ export const MarkdownContent = memo(function MarkdownContent({ content }: { cont
             sx={{
               overflowX: 'auto',
               my: 1.5,
-              borderRadius: 2,
+              borderRadius: 3,
               border: `1px solid ${theme.palette.outlineVariant}`,
             }}
           >
@@ -347,84 +387,85 @@ export const MarkdownContent = memo(function MarkdownContent({ content }: { cont
 
   return (
     <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
-      {content}
+      {normalized}
     </ReactMarkdown>
   );
 });
 
-// ==================== Reasoning & Thinking ====================
+// ==================== Reasoning & Thinking (RikkaHub 3-State: preview / expanded / collapsed) ====================
+
+type ReasoningViewMode = 'preview' | 'expanded' | 'collapsed';
 
 const ReasoningBlock = memo(function ReasoningBlock({
   content,
-  isStreaming,
-  startedAt,
-  durationSec,
+  isThinking,
+  thinkingDurationMs,
 }: {
   content: string;
-  isStreaming?: boolean;
-  startedAt?: number;
-  durationSec?: number;
+  isThinking?: boolean;
+  thinkingDurationMs?: number;
 }) {
-  const [expanded, setExpanded] = useState(true);
+  const [viewMode, setViewMode] = useState<ReasoningViewMode>('preview');
   const contentRef = useRef<HTMLDivElement | null>(null);
-  const startRef = useRef<number>(startedAt || Date.now());
-  const [elapsedSec, setElapsedSec] = useState<number>(() => {
-    if (typeof durationSec === 'number' && durationSec > 0) return durationSec;
-    return startedAt ? Math.max((Date.now() - startedAt) / 1000, 0) : 0;
+  const anchorRef = useRef<{ baseMs: number; at: number }>({
+    baseMs: thinkingDurationMs || 0,
+    at: Date.now(),
   });
+  const [displaySec, setDisplaySec] = useState<number>(() =>
+    typeof thinkingDurationMs === 'number' && thinkingDurationMs > 0 ? thinkingDurationMs / 1000 : 0
+  );
   const theme = useTheme();
 
   useEffect(() => {
-    if (startedAt) {
-      startRef.current = startedAt;
-    }
-  }, [startedAt]);
+    const baseMs = typeof thinkingDurationMs === 'number' && thinkingDurationMs >= 0 ? thinkingDurationMs : 0;
+    anchorRef.current = { baseMs, at: Date.now() };
+    setDisplaySec(baseMs / 1000);
+  }, [thinkingDurationMs]);
 
   useEffect(() => {
-    if (!isStreaming) {
-      if (typeof durationSec === 'number' && durationSec > 0) {
-        setElapsedSec(durationSec);
-      }
-      return;
-    }
+    if (!isThinking) return;
     const tick = () => {
-      setElapsedSec(Math.max((Date.now() - startRef.current) / 1000, 0));
+      const { baseMs, at } = anchorRef.current;
+      setDisplaySec(Math.max((baseMs + (Date.now() - at)) / 1000, 0));
     };
     tick();
     const timer = window.setInterval(tick, 100);
     return () => window.clearInterval(timer);
-  }, [isStreaming, durationSec]);
+  }, [isThinking]);
 
   useEffect(() => {
-    if (isStreaming && expanded && contentRef.current) {
+    if (isThinking && viewMode === 'preview' && contentRef.current) {
       contentRef.current.scrollTop = contentRef.current.scrollHeight;
     }
-  }, [content, isStreaming, expanded]);
+  }, [content, isThinking, viewMode]);
 
   if (!content.trim()) return null;
+
+  const isOpen = viewMode !== 'collapsed';
+  const isPreview = viewMode === 'preview';
 
   return (
     <Box
       sx={{
         mb: 1.5,
-        borderRadius: 4,
+        borderRadius: 3.5,
         overflow: 'hidden',
+        bgcolor: theme.palette.surfaceContainerLow,
         border: `1px solid ${theme.palette.outlineVariant}`,
-        bgcolor: theme.palette.surfaceContainer,
       }}
     >
       <Box
-        onClick={() => setExpanded((v) => !v)}
+        onClick={() => setViewMode((m) => (m === 'collapsed' ? 'preview' : 'collapsed'))}
         sx={{
           display: 'flex',
           alignItems: 'center',
           gap: 1,
           px: 1.75,
-          py: 1,
+          py: 0.9,
           cursor: 'pointer',
           userSelect: 'none',
           transition: 'background-color 0.15s',
-          '&:hover': { bgcolor: theme.palette.surfaceContainerHigh },
+          '&:hover': { bgcolor: theme.palette.surfaceContainer },
         }}
       >
         <Brain size={15} style={{ color: theme.palette.primary.main, flexShrink: 0 }} />
@@ -432,7 +473,7 @@ const ReasoningBlock = memo(function ReasoningBlock({
           <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.primary', fontSize: '0.8rem' }}>
             思考
           </Typography>
-          {(elapsedSec > 0 || isStreaming) && (
+          {(displaySec > 0 || isThinking) && (
             <Typography
               component="span"
               sx={{
@@ -441,31 +482,57 @@ const ReasoningBlock = memo(function ReasoningBlock({
                 fontVariantNumeric: 'tabular-nums',
               }}
             >
-              {elapsedSec.toFixed(1)}s
+              {displaySec.toFixed(1)}s
             </Typography>
           )}
         </Box>
+        {isThinking && <CircularProgress size={11} thickness={5} sx={{ mr: 0.25 }} />}
+        {isOpen && (
+          <Tooltip title={isPreview ? '完整展开' : '限高预览'}>
+            <IconButton
+              size="small"
+              onClick={(e) => {
+                e.stopPropagation();
+                setViewMode((m) => (m === 'preview' ? 'expanded' : 'preview'));
+              }}
+              sx={{ p: 0.35, color: 'text.secondary' }}
+            >
+              {isPreview ? <Maximize2 size={13} /> : <Minimize2 size={13} />}
+            </IconButton>
+          </Tooltip>
+        )}
         <Box sx={{ display: 'flex', alignItems: 'center', color: 'text.secondary' }}>
-          {expanded ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+          {isOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
         </Box>
       </Box>
-      <Collapse in={expanded}>
+      <Collapse in={isOpen}>
         <Box
           ref={contentRef}
           sx={{
             px: 1.75,
-            py: 1.15,
+            py: 1,
             borderTop: `1px solid ${theme.palette.outlineVariant}`,
-            bgcolor: theme.palette.surfaceContainerLow,
             color: 'text.secondary',
             fontSize: '0.8125rem',
             lineHeight: 1.55,
-            whiteSpace: 'pre-wrap',
-            maxHeight: 'calc(1.55em * 5 + 1.4rem)',
-            overflowY: 'auto',
+            '& p': { my: 0.45, fontSize: '0.8125rem', lineHeight: 1.55, color: 'text.secondary' },
+            '& strong': { color: 'text.primary', fontWeight: 600 },
+            '& ul, & ol': { my: 0.4, pl: 2.25 },
+            '& li': { my: 0.2, fontSize: '0.8125rem', lineHeight: 1.55 },
+            ...(isPreview
+              ? {
+                  maxHeight: 'calc(1.55em * 5 + 1.4rem)',
+                  overflowY: 'auto',
+                  maskImage: 'linear-gradient(to bottom, black 78%, transparent 100%)',
+                  WebkitMaskImage: 'linear-gradient(to bottom, black 78%, transparent 100%)',
+                }
+              : {
+                  maxHeight: 'none',
+                  overflowY: 'visible',
+                }),
           }}
         >
-          {content}
+          <MarkdownContent content={content} />
         </Box>
       </Collapse>
     </Box>
@@ -473,96 +540,183 @@ const ReasoningBlock = memo(function ReasoningBlock({
 });
 
 const ThinkingBlock = memo(function ThinkingBlock({ content }: { content: string }) {
-  return <ReasoningBlock content={content} isStreaming={false} />;
+  return <ReasoningBlock content={content} isThinking={false} />;
 });
 
-// ==================== Tool Call Block ====================
+// ==================== Chain of Thought Tool Timeline (RikkaHub style) ====================
 
 const ToolCallBlock = memo(function ToolCallBlock({ toolCalls }: { toolCalls: ToolCall[] }) {
-  const [expanded, setExpanded] = useState(false);
+  const [showAll, setShowAll] = useState(false);
+  const [openStepIds, setOpenStepIds] = useState<Record<string, boolean>>({});
   const theme = useTheme();
 
   if (!toolCalls || toolCalls.length === 0) return null;
 
-  const executingTools = toolCalls.filter((t) => t.status === 'executing');
-  const completedCount = toolCalls.length - executingTools.length;
+  const collapsedVisibleCount = 2;
+  const canCollapse = toolCalls.length > collapsedVisibleCount;
+  const visibleTools = showAll || !canCollapse ? toolCalls : toolCalls.slice(-collapsedVisibleCount);
+  const hiddenCount = Math.max(toolCalls.length - collapsedVisibleCount, 0);
+
+  const toggleStep = (key: string) => {
+    setOpenStepIds((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
 
   return (
     <Box
       sx={{
-        mb: 1.25,
-        borderRadius: 2.5,
-        overflow: 'hidden',
-        border: `1px solid ${theme.palette.outlineVariant}`,
+        mb: 1.5,
+        px: 1.5,
+        py: 1.1,
+        borderRadius: 3.5,
         bgcolor: theme.palette.surfaceContainerLow,
+        border: `1px solid ${theme.palette.outlineVariant}`,
+        width: showAll ? '100%' : 'fit-content',
+        maxWidth: '100%',
       }}
     >
-      <Box
-        onClick={() => setExpanded((v) => !v)}
-        sx={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: 1,
-          px: 1.5,
-          py: 0.875,
-          cursor: 'pointer',
-          userSelect: 'none',
-          '&:hover': { bgcolor: theme.palette.surfaceContainer },
-        }}
-      >
-        <Wrench size={14} style={{ color: theme.palette.primary.main, flexShrink: 0 }} />
-        <Typography variant="caption" sx={{ fontWeight: 600, flex: 1 }}>
-          {executingTools.length > 0
-            ? `正在执行: ${formatToolLine(executingTools[0])}`
-            : `已调用 ${completedCount} 个工具`}
-        </Typography>
-        {executingTools.length > 0 && <CircularProgress size={12} />}
-        <ChevronRight
-          size={14}
-          style={{
-            transform: expanded ? 'rotate(90deg)' : 'none',
-            transition: 'transform 0.2s',
-            color: theme.palette.text.secondary,
-          }}
-        />
-      </Box>
-      <Collapse in={expanded}>
+      {canCollapse && (
         <Box
+          onClick={() => setShowAll((v) => !v)}
           sx={{
-            px: 1.5,
-            py: 1,
-            borderTop: `1px solid ${theme.palette.outlineVariant}`,
-            display: 'flex',
-            flexDirection: 'column',
+            display: 'inline-flex',
+            alignItems: 'center',
             gap: 0.75,
+            mb: 0.75,
+            px: 0.75,
+            py: 0.35,
+            borderRadius: 2,
+            cursor: 'pointer',
+            color: 'primary.main',
+            fontSize: '0.76rem',
+            fontWeight: 600,
+            userSelect: 'none',
+            '&:hover': { bgcolor: theme.palette.surfaceContainer },
           }}
         >
-          {toolCalls.map((tool, i) => (
-            <Box
-              key={tool.id || i}
-              sx={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 1,
-                fontSize: '0.78rem',
-                color: 'text.secondary',
-                fontFamily: 'monospace',
-              }}
-            >
-              <Chip
-                size="small"
-                label={tool.status === 'executing' ? '运行中' : '完成'}
-                color={tool.status === 'executing' ? 'primary' : 'success'}
-                variant="outlined"
-                sx={{ height: 20, fontSize: '0.68rem' }}
-              />
-              <Typography variant="caption" noWrap sx={{ fontFamily: 'monospace', flex: 1 }}>
-                {formatToolLine(tool)}
-              </Typography>
-            </Box>
-          ))}
+          {showAll ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          <span>{showAll ? '收起历史步骤' : `展开其余 ${hiddenCount} 个工具步骤`}</span>
         </Box>
-      </Collapse>
+      )}
+
+      <Box sx={{ display: 'flex', flexDirection: 'column' }}>
+        {visibleTools.map((tool, i) => {
+          const stepKey = tool.id || `step_${i}`;
+          const isStepOpen = Boolean(openStepIds[stepKey]);
+          const isLast = i === visibleTools.length - 1;
+          const isRunning = tool.status === 'executing';
+          const hasDetail = Boolean(tool.arguments || tool.result);
+
+          return (
+            <Box key={stepKey} sx={{ display: 'flex', gap: 1.25 }}>
+              {/* Vertical timeline rail */}
+              <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', width: 16, flexShrink: 0, pt: 0.45 }}>
+                {isRunning ? (
+                  <CircularProgress size={12} thickness={5} />
+                ) : (
+                  <Box
+                    sx={{
+                      width: 8,
+                      height: 8,
+                      borderRadius: '50%',
+                      bgcolor: theme.palette.primary.main,
+                      mt: 0.25,
+                    }}
+                  />
+                )}
+                {!isLast && (
+                  <Box
+                    sx={{
+                      width: 1.5,
+                      flex: 1,
+                      minHeight: 14,
+                      my: 0.35,
+                      bgcolor: theme.palette.outlineVariant,
+                    }}
+                  />
+                )}
+              </Box>
+
+              {/* Step content */}
+              <Box sx={{ flex: 1, minWidth: 0, pb: isLast ? 0 : 0.85 }}>
+                <Box
+                  onClick={() => hasDetail && toggleStep(stepKey)}
+                  sx={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 0.75,
+                    cursor: hasDetail ? 'pointer' : 'default',
+                    borderRadius: 1.5,
+                    py: 0.15,
+                    px: 0.5,
+                    mx: -0.5,
+                    '&:hover': hasDetail ? { bgcolor: theme.palette.surfaceContainer } : undefined,
+                  }}
+                >
+                  <Wrench size={13} style={{ color: theme.palette.primary.main, flexShrink: 0 }} />
+                  <Typography
+                    variant="caption"
+                    noWrap
+                    sx={{
+                      fontFamily: '"JetBrains Mono", ui-monospace, monospace',
+                      fontSize: '0.76rem',
+                      fontWeight: 500,
+                      color: 'text.primary',
+                      flex: 1,
+                    }}
+                  >
+                    {formatToolLine(tool)}
+                  </Typography>
+                  {hasDetail && (
+                    <ChevronRight
+                      size={13}
+                      style={{
+                        color: theme.palette.text.secondary,
+                        transform: isStepOpen ? 'rotate(90deg)' : 'none',
+                        transition: 'transform 0.15s',
+                        flexShrink: 0,
+                      }}
+                    />
+                  )}
+                </Box>
+                <Collapse in={isStepOpen}>
+                  <Box
+                    sx={{
+                      mt: 0.5,
+                      p: 1,
+                      borderRadius: 2,
+                      bgcolor: theme.palette.surfaceContainer,
+                      fontFamily: '"JetBrains Mono", ui-monospace, monospace',
+                      fontSize: '0.72rem',
+                      color: 'text.secondary',
+                      maxHeight: 160,
+                      overflowY: 'auto',
+                      whiteSpace: 'pre-wrap',
+                      wordBreak: 'break-all',
+                    }}
+                  >
+                    {tool.arguments && (
+                      <Box sx={{ mb: tool.result ? 0.75 : 0 }}>
+                        <Typography variant="caption" sx={{ fontWeight: 700, display: 'block', mb: 0.25 }}>
+                          Args
+                        </Typography>
+                        {tool.arguments}
+                      </Box>
+                    )}
+                    {tool.result && (
+                      <Box>
+                        <Typography variant="caption" sx={{ fontWeight: 700, display: 'block', mb: 0.25 }}>
+                          Result
+                        </Typography>
+                        {tool.result.slice(0, 1200)}
+                      </Box>
+                    )}
+                  </Box>
+                </Collapse>
+              </Box>
+            </Box>
+          );
+        })}
+      </Box>
     </Box>
   );
 });
@@ -665,6 +819,7 @@ interface MessageBubbleProps {
   message: ChatMessage;
   fallbackModel?: string;
   fallbackIcon?: string;
+  contextLength?: number;
   isLoading: boolean;
   isLastMessage: boolean;
   isReadOnly: boolean;
@@ -683,6 +838,7 @@ export const MessageBubble = memo(function MessageBubble({
   message,
   fallbackModel,
   fallbackIcon,
+  contextLength,
   isLoading,
   isLastMessage,
   isReadOnly,
@@ -700,6 +856,7 @@ export const MessageBubble = memo(function MessageBubble({
   const isUser = message.role === 'user';
   const { t } = useTranslation();
   const [showActions, setShowActions] = useState(false);
+  const [nerdAnchor, setNerdAnchor] = useState<HTMLElement | null>(null);
 
   if (message.role === 'system') return null;
 
@@ -790,49 +947,44 @@ export const MessageBubble = memo(function MessageBubble({
 
   const displayModel = message.model || fallbackModel || 'Assistant';
   const isCurrentlyStreaming = Boolean(message._isStreaming || (isLoading && isLastMessage));
+  const displayTokPerSec = isCurrentlyStreaming
+    ? (message.realtimeTokensPerSecond ?? message.avgTokensPerSecond ?? message.tokensPerSecond)
+    : (message.avgTokensPerSecond ?? message.tokensPerSecond);
+  const speedPrefix = isCurrentlyStreaming ? '实时' : '平均';
+  const totalCtxTokens = message.usage?.total_tokens ?? message.contextTokens;
   const hasTelemetry =
-    (message.tokensPerSecond !== undefined && message.tokensPerSecond > 0) ||
-    message.contextTokens !== undefined ||
-    message.usage?.total_tokens !== undefined;
+    (displayTokPerSec !== undefined && displayTokPerSec > 0) ||
+    (totalCtxTokens !== undefined && totalCtxTokens > 0);
 
   return (
     <Box
       sx={{
         display: 'flex',
         flexDirection: 'column',
-        mb: 2.5,
+        mb: 3.25,
         px: { xs: 1.5, sm: 2.5 },
       }}
       onMouseEnter={() => setShowActions(true)}
       onMouseLeave={() => setShowActions(false)}
     >
-      {/* MD3 Tonal Assistant Header */}
-      <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 0.875, pl: 0.25 }}>
+      {/* Material You Borderless Assistant Header */}
+      <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1 }}>
         <ModelIcon modelId={displayModel} icon={fallbackIcon} size={22} />
-        <Typography variant="subtitle2" sx={{ fontWeight: 600, fontSize: '0.84rem', letterSpacing: '0.01em' }}>
+        <Typography variant="subtitle2" sx={{ fontWeight: 600, fontSize: '0.86rem', letterSpacing: '0.01em' }}>
           {displayModel}
         </Typography>
         {isCurrentlyStreaming && (
-          <CircularProgress size={12} thickness={5} sx={{ ml: 0.5 }} />
+          <CircularProgress size={12} thickness={5} sx={{ ml: 0.25 }} />
         )}
       </Stack>
 
-      {/* MD3 Assistant Tonal Surface Card */}
-      <Paper
-        elevation={0}
-        sx={{
-          p: { xs: 1.75, sm: 2.25 },
-          borderRadius: '6px 20px 20px 20px',
-          bgcolor: theme.palette.surfaceContainerLow,
-          border: `1px solid ${theme.palette.outlineVariant}`,
-          minWidth: 0,
-        }}
-      >
+      {/* Material You Borderless Assistant Content (No Bubble) */}
+      <Box sx={{ minWidth: 0, pl: { xs: 0, sm: 0.25 } }}>
         {message.reasoning_content ? (
           <ReasoningBlock
             content={message.reasoning_content}
-            isStreaming={isCurrentlyStreaming}
-            startedAt={message.timestamp}
+            isThinking={Boolean(message.isThinking && isCurrentlyStreaming)}
+            thinkingDurationMs={message.thinkingDurationMs}
           />
         ) : thinking ? (
           <ThinkingBlock content={thinking} />
@@ -842,23 +994,22 @@ export const MessageBubble = memo(function MessageBubble({
 
         <Box sx={{ wordBreak: 'break-word' }}>
           {output ? (
-            <Box sx={{ fontSize: '0.925rem' }}>
+            <Box sx={{ fontSize: '0.9375rem' }}>
               <MarkdownContent content={output} />
             </Box>
           ) : isCurrentlyStreaming ? (
-            <Typography variant="body2" color="text.secondary" sx={{ py: 0.25 }}>
+            <Typography variant="body2" color="text.secondary" sx={{ py: 0.5 }}>
               {t('chat.thinking', '正在生成回复...')}
             </Typography>
           ) : null}
         </Box>
 
-        {/* MD3 Action Bar + Live Telemetry Footer */}
+        {/* Borderless MD3 Action Bar + Server-Driven Telemetry Footer */}
         {(output || hasTelemetry) && (
           <Box
             sx={{
-              mt: 1.25,
-              pt: 0.875,
-              borderTop: `1px solid ${theme.palette.outlineVariant}`,
+              mt: 1,
+              pt: 0.5,
               display: 'flex',
               flexWrap: 'wrap',
               alignItems: 'center',
@@ -867,7 +1018,7 @@ export const MessageBubble = memo(function MessageBubble({
             }}
           >
             {output ? (
-              <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.25, opacity: showActions ? 1 : 0.72, transition: 'opacity 0.15s' }}>
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.25, opacity: showActions ? 1 : 0.6, transition: 'opacity 0.15s' }}>
                 <Tooltip title="复制">
                   <IconButton size="small" onClick={onCopy} sx={{ p: 0.55, borderRadius: 999 }}>
                     <Copy size={14} />
@@ -881,14 +1032,37 @@ export const MessageBubble = memo(function MessageBubble({
                   </Tooltip>
                 )}
                 {(isPublicSession || isReadOnly) && onFork && (
-                  <Tooltip title="Fork Conversation">
+                  <Tooltip title="Fork 会话">
                     <IconButton size="small" onClick={onFork} sx={{ p: 0.55, borderRadius: 999 }}>
                       <GitFork size={14} />
                     </IconButton>
                   </Tooltip>
                 )}
+                <Tooltip title="导出 Markdown">
+                  <IconButton
+                    size="small"
+                    onClick={() => {
+                      const md = [
+                        message.reasoning_content ? `> **思考过程**\n>\n${message.reasoning_content.split('\n').map((l) => `> ${l}`).join('\n')}\n\n` : '',
+                        output,
+                      ].join('');
+                      const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `${displayModel}-${message.timestamp || Date.now()}.md`;
+                      document.body.appendChild(a);
+                      a.click();
+                      document.body.removeChild(a);
+                      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                    }}
+                    sx={{ p: 0.55, borderRadius: 999 }}
+                  >
+                    <FileDown size={14} />
+                  </IconButton>
+                </Tooltip>
                 {onInfo && (
-                  <Tooltip title="查看信息">
+                  <Tooltip title="查看详情">
                     <IconButton size="small" onClick={onInfo} sx={{ p: 0.55, borderRadius: 999 }}>
                       <Info size={14} />
                     </IconButton>
@@ -907,29 +1081,142 @@ export const MessageBubble = memo(function MessageBubble({
             )}
 
             {hasTelemetry && (
-              <Stack
-                direction="row"
-                spacing={1.5}
-                alignItems="center"
-                sx={{ color: 'text.secondary', fontSize: '0.73rem', fontVariantNumeric: 'tabular-nums' }}
-              >
-                {message.tokensPerSecond !== undefined && message.tokensPerSecond > 0 && (
-                  <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.4 }}>
-                    <Zap size={12} />
-                    <span>{message.tokensPerSecond.toFixed(1)} tok/s</span>
-                  </Box>
-                )}
-                {(message.contextTokens !== undefined || message.usage?.total_tokens !== undefined) && (
-                  <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.4 }}>
-                    <Layers size={12} />
-                    <span>{message.usage?.total_tokens ?? message.contextTokens} 上下文</span>
-                  </Box>
-                )}
-              </Stack>
+              <>
+                <Stack
+                  direction="row"
+                  spacing={1.25}
+                  alignItems="center"
+                  onClick={(e) => setNerdAnchor(e.currentTarget)}
+                  sx={{
+                    color: 'text.secondary',
+                    fontSize: '0.73rem',
+                    fontVariantNumeric: 'tabular-nums',
+                    px: 1,
+                    py: 0.35,
+                    borderRadius: 999,
+                    cursor: 'pointer',
+                    userSelect: 'none',
+                    transition: 'background-color 0.15s',
+                    '&:hover': { bgcolor: theme.palette.surfaceContainerHigh },
+                  }}
+                >
+                  {message.toolCalls && message.toolCalls.length > 1 && (
+                    <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.35 }}>
+                      <Repeat size={12} />
+                      <span>{message.toolCalls.length} 步</span>
+                    </Box>
+                  )}
+                  {displayTokPerSec !== undefined && displayTokPerSec > 0 && (
+                    <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.35 }}>
+                      <Zap size={12} />
+                      <span>{speedPrefix} {displayTokPerSec.toFixed(1)} tok/s</span>
+                    </Box>
+                  )}
+                  {totalCtxTokens !== undefined && totalCtxTokens > 0 && (
+                    <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.35 }}>
+                      <Layers size={12} />
+                      <span>{formatContextLength(totalCtxTokens)} 上下文</span>
+                    </Box>
+                  )}
+                </Stack>
+
+                {/* RikkaHub-style Rich Telemetry Popover */}
+                <Popover
+                  open={Boolean(nerdAnchor)}
+                  anchorEl={nerdAnchor}
+                  onClose={() => setNerdAnchor(null)}
+                  anchorOrigin={{ vertical: 'top', horizontal: 'right' }}
+                  transformOrigin={{ vertical: 'bottom', horizontal: 'right' }}
+                  PaperProps={{
+                    sx: {
+                      p: 2,
+                      borderRadius: 3.5,
+                      minWidth: 260,
+                      maxWidth: 320,
+                      bgcolor: theme.palette.surfaceContainerHigh,
+                      border: `1px solid ${theme.palette.outlineVariant}`,
+                      boxShadow: 4,
+                    },
+                  }}
+                >
+                  <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1, fontSize: '0.82rem' }}>
+                    用量与性能统计
+                  </Typography>
+                  {contextLength && contextLength > 0 && totalCtxTokens !== undefined && (
+                    <Box sx={{ mb: 1.25 }}>
+                      <Stack direction="row" justifyContent="space-between" sx={{ mb: 0.4 }}>
+                        <Typography variant="caption" color="text.secondary">
+                          上下文窗口占用
+                        </Typography>
+                        <Typography variant="caption" sx={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>
+                          {formatContextLength(totalCtxTokens)} / {formatContextLength(contextLength)} (
+                          {Math.min((totalCtxTokens / contextLength) * 100, 100).toFixed(1)}%)
+                        </Typography>
+                      </Stack>
+                      <LinearProgress
+                        variant="determinate"
+                        value={Math.min((totalCtxTokens / contextLength) * 100, 100)}
+                        sx={{ height: 5, borderRadius: 999, bgcolor: theme.palette.surfaceContainerHighest }}
+                      />
+                    </Box>
+                  )}
+                  <Stack spacing={0.55} sx={{ fontSize: '0.76rem', fontVariantNumeric: 'tabular-nums' }}>
+                    <Stack direction="row" justifyContent="space-between">
+                      <Typography variant="caption" color="text.secondary">模型</Typography>
+                      <Typography variant="caption" sx={{ fontWeight: 600 }}>{displayModel}</Typography>
+                    </Stack>
+                    {displayTokPerSec !== undefined && displayTokPerSec > 0 && (
+                      <Stack direction="row" justifyContent="space-between">
+                        <Typography variant="caption" color="text.secondary">
+                          {isCurrentlyStreaming ? '实时速率' : '平均速率'}
+                        </Typography>
+                        <Typography variant="caption" sx={{ fontWeight: 600 }}>
+                          {displayTokPerSec.toFixed(1)} tok/s
+                        </Typography>
+                      </Stack>
+                    )}
+                    {message.ttftMs !== undefined && (
+                      <Stack direction="row" justifyContent="space-between">
+                        <Typography variant="caption" color="text.secondary">首字延迟 (TTFT)</Typography>
+                        <Typography variant="caption" sx={{ fontWeight: 600 }}>
+                          {(message.ttftMs / 1000).toFixed(2)}s
+                        </Typography>
+                      </Stack>
+                    )}
+                    {message.thinkingDurationMs !== undefined && (
+                      <Stack direction="row" justifyContent="space-between">
+                        <Typography variant="caption" color="text.secondary">思考耗时</Typography>
+                        <Typography variant="caption" sx={{ fontWeight: 600 }}>
+                          {(message.thinkingDurationMs / 1000).toFixed(1)}s
+                        </Typography>
+                      </Stack>
+                    )}
+                    {message.durationMs !== undefined && (
+                      <Stack direction="row" justifyContent="space-between">
+                        <Typography variant="caption" color="text.secondary">总耗时</Typography>
+                        <Typography variant="caption" sx={{ fontWeight: 600 }}>
+                          {(message.durationMs / 1000).toFixed(2)}s
+                        </Typography>
+                      </Stack>
+                    )}
+                    {message.usage && (
+                      <>
+                        <Divider sx={{ my: 0.5 }} />
+                        <Stack direction="row" justifyContent="space-between">
+                          <Typography variant="caption" color="text.secondary">输入 / 输出 Tokens</Typography>
+                          <Typography variant="caption" sx={{ fontWeight: 600 }}>
+                            {message.usage.prompt_tokens.toLocaleString()} / {message.usage.completion_tokens.toLocaleString()}
+                          </Typography>
+                        </Stack>
+                      </>
+                    )}
+                  </Stack>
+                </Popover>
+              </>
             )}
           </Box>
         )}
-      </Paper>
+      </Box>
     </Box>
   );
 });

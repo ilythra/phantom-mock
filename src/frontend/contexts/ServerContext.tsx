@@ -94,10 +94,12 @@ export function ServerProvider({ children }: { children: ReactNode }) {
  .catch(console.error);
  }
 
- fetch('/api/user/api-keys', { headers })
- .then(res => res.json())
- .then(data => setApiKeys(data.keys || []))
- .catch(console.error);
+  if (token) {
+    fetch('/api/user/api-keys', { headers })
+      .then(res => res.json())
+      .then(data => setApiKeys(data.keys || []))
+      .catch(console.error);
+  }
  }, [fetchModels, token, user, authLoading]);
 
  const handleMessage = useCallback((msg: WSMessage) => {

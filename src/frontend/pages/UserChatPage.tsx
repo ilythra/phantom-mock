@@ -21,6 +21,7 @@ import {
   Tooltip,
   Stack,
   Divider,
+  CircularProgress,
 } from '@mui/material';
 import {
   Plus,
@@ -31,8 +32,12 @@ import {
   Sparkles,
   Globe2,
   Lock,
+  Link2,
   PanelRight,
   PanelRightClose,
+  PanelLeftClose,
+  PanelLeftOpen,
+  ListTree,
   ArrowDown,
   GitFork,
 } from 'lucide-react';
@@ -48,19 +53,16 @@ import { ModelIcon } from '../components/ModelIcon';
 import { ChatSidebar } from './chat/ChatSidebar';
 import { ChatComposer } from './chat/ChatComposer';
 import { ContextWarningBar, MessageBubble } from './chat/MarkdownRenderers';
+import { consumeChatSseStream, applyStreamStateToMessage } from './chat/streamConsumer';
 import {
   type ChatMessage,
   type ChatSession,
-  type ToolCall,
   type UploadedFile,
   API_TYPES,
   DEFAULT_SYSTEM_PROMPT,
   DEFAULT_TIMEOUT,
-  CHAT_DRAWER_WIDTH,
   MAX_FILE_SIZE_IMAGE,
   MAX_FILE_SIZE_TEXT,
-  estimateMessagesTokens,
-  estimateTokens,
   isImageFile,
   isCodeFile,
 } from './chat/types';
@@ -79,6 +81,7 @@ export function UserChatPage() {
     setSessions,
     loadSessionFromServer,
   } = useChat();
+
   const currentSession = useMemo(
     () => (sessions.find((s) => s.id === currentSessionId) || null) as ChatSession | null,
     [sessions, currentSessionId]
@@ -89,13 +92,18 @@ export function UserChatPage() {
   const { id: sessionIdFromUrl } = useParams<{ id?: string }>();
   const navigate = useNavigate();
 
-  // State
+  // Core UI state
   const [input, setInput] = useState('');
   const [files, setFiles] = useState<UploadedFile[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
-  const [sessionDrawerOpen, setSessionDrawerOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return localStorage.getItem('chat_sidebar_collapsed') === 'true';
+  });
+  const [quickJumpAnchor, setQuickJumpAnchor] = useState<null | HTMLElement>(null);
+  const [workspaceOpen, setWorkspaceOpen] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [renameDialogOpen, setRenameDialogOpen] = useState(false);
   const [renameTitle, setRenameTitle] = useState('');
@@ -112,8 +120,11 @@ export function UserChatPage() {
   const [messageInfo, setMessageInfo] = useState<ChatMessage | null>(null);
   const [editMessageState, setEditMessageState] = useState<{ index: number; content: string } | null>(null);
   const [isUserNearBottom, setIsUserNearBottom] = useState(true);
+  const [sessionFetching, setSessionFetching] = useState(false);
+  const [sessionNotFound, setSessionNotFound] = useState(false);
+  const [forking, setForking] = useState(false);
+  const [togglingPublic, setTogglingPublic] = useState(false);
 
-  // Per-session customization params (persisted in localStorage per session)
   const [sessionParams, setSessionParams] = useState<ChatSessionParams>({
     systemPrompt: DEFAULT_SYSTEM_PROMPT,
     temperature: 0.7,
@@ -127,7 +138,7 @@ export function UserChatPage() {
 
   // Workspace resize
   const [workspaceWidth, setWorkspaceWidth] = useState(() => {
-    const saved = localStorage.getItem('workspaceWidth');
+    const saved = typeof window !== 'undefined' ? localStorage.getItem('workspaceWidth') : null;
     return saved ? parseInt(saved, 10) : 400;
   });
   const workspaceWidthRef = useRef(workspaceWidth);
@@ -135,15 +146,40 @@ export function UserChatPage() {
   const workspaceResizeRef = useRef<{ startX: number; startWidth: number } | null>(null);
 
   const messageContainerRef = useRef<HTMLDivElement | null>(null);
-  const streamContentRef = useRef<string>('');
-  const reasoningContentRef = useRef<string>('');
-  const streamUpdateTimeoutRef = useRef<number | null>(null);
-  const userCancelledRef = useRef<boolean>(false);
-
+  const reconnectingSessionRef = useRef<string | null>(null);
   const isReadOnly = Boolean(currentSession?.isReadOnly);
-  const [sessionFetching, setSessionFetching] = useState(false);
-  const [sessionNotFound, setSessionNotFound] = useState(false);
-  const [forking, setForking] = useState(false);
+
+  const currentModelObj = useMemo(
+    () => models.find((m) => m.id === currentSession?.model) || models[0],
+    [models, currentSession?.model]
+  );
+
+  const hasFileTree = Boolean(
+    currentSession && (currentSession as any).fileTree && (currentSession as any).fileTree.length > 0
+  );
+
+  const userTurnAnchors = useMemo(() => {
+    if (!currentSession?.messages) return [];
+    return currentSession.messages
+      .map((m, idx) => ({ idx, role: m.role, text: (m.content || '').trim() }))
+      .filter((m) => m.role === 'user' && m.text.length > 0);
+  }, [currentSession?.messages]);
+
+  const toggleSidebarCollapsed = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('chat_sidebar_collapsed', String(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const showToast = useCallback((message: string) => {
+    setSnackbar({ open: true, message });
+  }, []);
 
   // Sync URL session id
   useEffect(() => {
@@ -167,9 +203,7 @@ export function UserChatPage() {
       .then((loaded) => {
         if (cancelled) return;
         if (loaded) {
-          setSessions((prev) =>
-            prev.some((s) => s.id === loaded.id) ? prev : [loaded, ...prev]
-          );
+          setSessions((prev) => (prev.some((s) => s.id === loaded.id) ? prev : [loaded, ...prev]));
           setCurrentSessionId(loaded.id);
         } else {
           setSessionNotFound(true);
@@ -205,6 +239,7 @@ export function UserChatPage() {
     });
   }, [currentSession?.id]);
 
+  // Reconnect to active server-side run if page was refreshed / reopened mid-generation
   useEffect(() => {
     if (!currentSession || !token || loading) return;
     const lastMsg = currentSession.messages[currentSession.messages.length - 1];
@@ -216,10 +251,6 @@ export function UserChatPage() {
     const controller = new AbortController();
     setAbortController(controller);
     setLoading(true);
-    let reconnectStartedAt = lastMsg.timestamp || Date.now();
-    streamContentRef.current = lastMsg.content || '';
-    reasoningContentRef.current = lastMsg.reasoning_content || '';
-    const toolCalls: ToolCall[] = Array.isArray(lastMsg.toolCalls) ? [...lastMsg.toolCalls] : [];
 
     (async () => {
       try {
@@ -229,6 +260,7 @@ export function UserChatPage() {
         });
 
         if (res.status === 204 || !res.ok || !res.body) {
+          // Run already finished while user was away — fetch authoritative persisted session
           const fresh = await loadSessionFromServer(sessionId);
           if (fresh) {
             setSessions((prev) => prev.map((s) => (s.id === sessionId ? fresh : s)));
@@ -236,162 +268,65 @@ export function UserChatPage() {
           return;
         }
 
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-
-        const applyLive = (final = false) => {
-          const elapsedSec = Math.max((Date.now() - reconnectStartedAt) / 1000, 0.1);
-          const outToks = estimateTokens(streamContentRef.current + reasoningContentRef.current);
-          const tokPerSec = outToks > 0 ? Number((outToks / elapsedSec).toFixed(1)) : undefined;
-          setSessions((prev) =>
-            prev.map((s) => {
-              if (s.id !== sessionId) return s;
-              const messages = [...s.messages];
-              const lastIdx = messages.length - 1;
-              if (messages[lastIdx]) {
-                messages[lastIdx] = {
-                  ...messages[lastIdx],
-                  content: streamContentRef.current,
-                  reasoning_content: reasoningContentRef.current || undefined,
-                  toolCalls: toolCalls.length > 0 ? [...toolCalls] : undefined,
-                  tokensPerSecond: tokPerSec,
-                  _isStreaming: final ? undefined : true,
-                };
-              }
-              return { ...s, messages };
-            })
-          );
-        };
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
-          for (const line of lines) {
-            if (!line.startsWith('data: ')) continue;
-            const data = line.slice(6);
-            if (data === '[DONE]') continue;
-            try {
-              const parsed = JSON.parse(data);
-              const delta = parsed.choices?.[0]?.delta;
-              if (!delta) continue;
-              if (delta.snapshot) {
-                streamContentRef.current = delta.content || '';
-                reasoningContentRef.current = delta.reasoning_content || '';
-                if (Array.isArray(delta.tool_calls_state)) {
-                  toolCalls.splice(0, toolCalls.length, ...delta.tool_calls_state);
+        await consumeChatSseStream(
+          res.body,
+          {
+            content: lastMsg.content || '',
+            reasoning_content: lastMsg.reasoning_content || '',
+            toolCalls: lastMsg.toolCalls || [],
+            metrics: {
+              realtimeTokensPerSecond: lastMsg.realtimeTokensPerSecond,
+              avgTokensPerSecond: lastMsg.avgTokensPerSecond ?? lastMsg.tokensPerSecond,
+              thinkingDurationMs: lastMsg.thinkingDurationMs,
+              isThinking: lastMsg.isThinking,
+              contextTokens: lastMsg.contextTokens,
+              durationMs: lastMsg.durationMs,
+              ttftMs: lastMsg.ttftMs,
+              usage: lastMsg.usage,
+            },
+          },
+          (streamState) => {
+            setSessions((prev) =>
+              prev.map((s) => {
+                if (s.id !== sessionId) return s;
+                const messages = [...s.messages];
+                const lastIdx = messages.length - 1;
+                if (lastIdx >= 0 && messages[lastIdx]?.role === 'assistant') {
+                  messages[lastIdx] = applyStreamStateToMessage(messages[lastIdx], streamState);
                 }
-                if (delta.startedAt) reconnectStartedAt = delta.startedAt;
-                applyLive(false);
-                continue;
-              }
-              if (delta.reasoning_content) {
-                reasoningContentRef.current += delta.reasoning_content;
-                applyLive(false);
-              }
-              if (delta.content) {
-                streamContentRef.current += delta.content;
-                applyLive(false);
-              }
-              if (delta.tool_calls) {
-                for (const tc of delta.tool_calls) {
-                  const idx = tc.index ?? toolCalls.length;
-                  let existing = toolCalls.find((item) => item._idx === idx);
-                  if (!existing && tc.function?.name) {
-                    existing = toolCalls.find((item) => item.name === tc.function.name && !item.status);
-                  }
-                  if (existing) {
-                    if (tc.function?.arguments) existing.arguments += tc.function.arguments;
-                    if (tc.function?.name) existing.name = tc.function.name;
-                    if (tc.id) existing.id = tc.id;
-                  } else {
-                    toolCalls.push({
-                      id: tc.id || `tc_${idx}`,
-                      name: tc.function?.name || '',
-                      arguments: tc.function?.arguments || '',
-                      _idx: idx,
-                    });
-                  }
-                }
-                applyLive(false);
-              }
-              if (delta.tool_progress) {
-                const tp = delta.tool_progress;
-                const existing = toolCalls.find((item) => item.id === tp.tool_call_id);
-                if (existing) {
-                  existing.status = tp.status;
-                  if (tp.status === 'completed' && tp.result !== undefined) {
-                    existing.result = tp.result;
-                  }
-                }
-                applyLive(false);
-              }
-            } catch {
-              // ignore
-            }
+                return { ...s, messages };
+              })
+            );
           }
-        }
-        applyLive(true);
+        );
+
+        // Sync final server state (including any workspace fileTree updates)
         const fresh = await loadSessionFromServer(sessionId);
         if (fresh) {
           setSessions((prev) => prev.map((s) => (s.id === sessionId ? fresh : s)));
         }
-      } catch {
-        // ignore abort on unmount
+      } catch (err: any) {
+        if (err?.name !== 'AbortError') {
+          const fresh = await loadSessionFromServer(sessionId);
+          if (fresh) {
+            setSessions((prev) => prev.map((s) => (s.id === sessionId ? fresh : s)));
+          }
+        }
       } finally {
+        setLoading(false);
+        setAbortController(null);
         if (reconnectingSessionRef.current === sessionId) {
           reconnectingSessionRef.current = null;
         }
-        setLoading(false);
-        setAbortController(null);
       }
     })();
+  }, [currentSession?.id, currentSession?.messages?.length, token, loading, loadSessionFromServer, setSessions]);
 
-    return () => {
-      controller.abort();
-      if (reconnectingSessionRef.current === sessionId) {
-        reconnectingSessionRef.current = null;
-      }
-    };
-  }, [currentSession?.id, currentSession?.messages.length, token]);
-
-  // Workspace resize handlers
-  const handleWorkspaceResizeStart = useCallback((e: React.MouseEvent) => {
-    e.preventDefault();
-    workspaceResizeRef.current = { startX: e.clientX, startWidth: workspaceWidthRef.current };
-    document.body.style.cursor = 'col-resize';
-    document.body.style.userSelect = 'none';
-  }, []);
-
-  useEffect(() => {
-    const handleMouseMove = (e: MouseEvent) => {
-      if (!workspaceResizeRef.current) return;
-      const { startX, startWidth } = workspaceResizeRef.current;
-      const diff = startX - e.clientX;
-      setWorkspaceWidth(Math.max(240, Math.min(800, startWidth + diff)));
-    };
-    const handleMouseUp = () => {
-      if (!workspaceResizeRef.current) return;
-      workspaceResizeRef.current = null;
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
-      localStorage.setItem('workspaceWidth', String(workspaceWidthRef.current));
-    };
-    window.addEventListener('mousemove', handleMouseMove);
-    window.addEventListener('mouseup', handleMouseUp);
-    return () => {
-      window.removeEventListener('mousemove', handleMouseMove);
-      window.removeEventListener('mouseup', handleMouseUp);
-    };
-  }, []);
-
+  // Auto-scroll when near bottom
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
-    const container = messageContainerRef.current;
-    if (!container) return;
-    container.scrollTo({ top: container.scrollHeight, behavior });
+    const el = messageContainerRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior });
   }, []);
 
   useEffect(() => {
@@ -403,43 +338,91 @@ export function UserChatPage() {
   const handleScrollMessages = useCallback(() => {
     const el = messageContainerRef.current;
     if (!el) return;
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setIsUserNearBottom(distance < 120);
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setIsUserNearBottom(dist < 100);
   }, []);
 
-  // Session creation
+  // Workspace resize handlers
+  const handleWorkspaceResizeStart = useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    workspaceResizeRef.current = { startX: e.clientX, startWidth: workspaceWidthRef.current };
+    const onMove = (ev: MouseEvent) => {
+      if (!workspaceResizeRef.current) return;
+      const delta = workspaceResizeRef.current.startX - ev.clientX;
+      const next = Math.min(Math.max(workspaceResizeRef.current.startWidth + delta, 260), 760);
+      setWorkspaceWidth(next);
+    };
+    const onUp = () => {
+      localStorage.setItem('workspaceWidth', String(workspaceWidthRef.current));
+      workspaceResizeRef.current = null;
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  }, []);
+
+  // Session actions
   const handleCreateNewSession = useCallback(async () => {
     const created = await createNewSession();
     if (created) {
+      setCurrentSessionId(created.id);
       navigate(`/chat/session/${created.id}`, { replace: true });
       setMobileDrawerOpen(false);
     }
-  }, [createNewSession, navigate]);
+  }, [createNewSession, setCurrentSessionId, navigate]);
 
   const handleDeleteSession = useCallback(
-    async (sessionId: string) => {
-      const ok = await deleteSession(sessionId);
-      if (ok && currentSessionId === sessionId) {
+    async (id: string) => {
+      await deleteSession(id);
+      if (currentSessionId === id) {
         navigate('/chat', { replace: true });
       }
     },
     [deleteSession, currentSessionId, navigate]
   );
 
+  const handleTogglePublic = useCallback(async () => {
+    if (!currentSession || isReadOnly || togglingPublic) return;
+    setTogglingPublic(true);
+    try {
+      const nextPublic = !currentSession.isPublic;
+      const ok = await updateSession(currentSession.id, { isPublic: nextPublic });
+      if (ok) {
+        if (nextPublic) {
+          const shareUrl = `${window.location.origin}/chat/session/${currentSession.id}`;
+          try {
+            await copyToClipboard(shareUrl);
+            showToast('会话已公开，分享链接已复制到剪贴板');
+          } catch {
+            showToast('会话已公开');
+          }
+        } else {
+          showToast('会话已设为私密');
+        }
+      }
+    } finally {
+      setTogglingPublic(false);
+    }
+  }, [currentSession, isReadOnly, togglingPublic, updateSession, showToast]);
+
+  const handleCopyShareLink = useCallback(async () => {
+    if (!currentSession) return;
+    const shareUrl = `${window.location.origin}/chat/session/${currentSession.id}`;
+    try {
+      await copyToClipboard(shareUrl);
+      showToast('分享链接已复制');
+    } catch {
+      showToast('复制失败，请手动复制地址栏链接');
+    }
+  }, [currentSession, showToast]);
+
   const handleUpdateParams = useCallback(
     (next: ChatSessionParams) => {
       setSessionParams(next);
       if (!currentSession) return;
       try {
-        localStorage.setItem(
-          `chat_params_${currentSession.id}`,
-          JSON.stringify({
-            temperature: next.temperature,
-            topP: next.topP,
-            maxTokens: next.maxTokens,
-            enableBuiltinTools: next.enableBuiltinTools,
-          })
-        );
+        localStorage.setItem(`chat_params_${currentSession.id}`, JSON.stringify(next));
       } catch {
         // ignore
       }
@@ -453,190 +436,85 @@ export function UserChatPage() {
     [currentSession, updateSession]
   );
 
-  // File handling
-  const handleChooseFiles = useCallback(
-    async (event: React.ChangeEvent<HTMLInputElement>) => {
-      const selected = event.target.files;
-      if (!selected || selected.length === 0) return;
-
-      const fileArray = Array.from(selected);
-      for (const file of fileArray) {
+  // File upload helpers
+  const processFiles = useCallback(
+    async (fileList: FileList | File[]) => {
+      const arr = Array.from(fileList);
+      for (const file of arr) {
         const isImg = isImageFile(file);
-        const isTxt = isCodeFile(file.name) || file.type.startsWith('text/') || file.name.endsWith('.md');
-        const isZip = file.name.toLowerCase().endsWith('.zip');
-
-        if (!isImg && !isTxt && !isZip) {
-          setError(`不支持的文件格式: ${file.name}`);
+        const isText = isCodeFile(file.name) || file.type.startsWith('text/');
+        if (isImg && file.size > MAX_FILE_SIZE_IMAGE) {
+          setError(`图片 ${file.name} 超过 10MB 限制`);
           continue;
         }
-
-        const maxSize = isImg ? MAX_FILE_SIZE_IMAGE : MAX_FILE_SIZE_TEXT;
-        if (file.size > maxSize) {
-          setError(isImg ? '图片最大 10MB' : '文件最大 200MB');
+        if (!isImg && file.size > MAX_FILE_SIZE_TEXT) {
+          setError(`文件 ${file.name} 超过大小限制`);
           continue;
         }
-
-        if (isZip && currentSessionId && token) {
-          const reader = new FileReader();
-          reader.onload = async () => {
-            const base64 = String(reader.result || '').split(',')[1];
-            if (!base64) return;
-            try {
-              const res = await fetch(`/api/session/${currentSessionId}/files/upload-zip`, {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${token}`,
-                },
-                body: JSON.stringify({ zipBase64: base64 }),
-              });
-              const data = await res.json();
-              if (data.fileTree) {
-                setSessions((prev) =>
-                  prev.map((s) => (s.id === currentSessionId ? { ...s, fileTree: data.fileTree } : s))
-                );
-                setSnackbar({ open: true, message: `已解压项目: ${file.name}` });
-              }
-            } catch (e: any) {
-              setError(`ZIP 解压失败: ${e.message}`);
-            }
-          };
-          reader.readAsDataURL(file);
-          continue;
-        }
-
-        const id = `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
-        const entry: UploadedFile = {
-          id,
-          name: file.name,
-          type: file.type || 'text/plain',
-          size: file.size,
-          loading: true,
-          progress: 30,
-        };
-        setFiles((prev) => [...prev, entry]);
-
+        const fileId = `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
         if (isImg) {
           const reader = new FileReader();
-          reader.onload = () => {
-            setFiles((prev) =>
-              prev.map((f) =>
-                f.id === id ? { ...f, dataUrl: String(reader.result || ''), loading: false, progress: 100 } : f
-              )
-            );
+          reader.onload = async () => {
+            const dataUrl = reader.result as string;
+            let attachmentId: string | undefined;
+            if (token) {
+              try {
+                const { uploadAttachment } = await import('../utils/attachments');
+                const uploaded = await uploadAttachment(token, file);
+                attachmentId = uploaded?.id;
+              } catch {
+                // fallback to inline dataUrl
+              }
+            }
+            setFiles((prev) => [
+              ...prev,
+              { id: fileId, name: file.name, type: file.type, size: file.size, dataUrl, attachmentId },
+            ]);
           };
           reader.readAsDataURL(file);
-        } else {
-          const reader = new FileReader();
-          reader.onload = () => {
-            setFiles((prev) =>
-              prev.map((f) =>
-                f.id === id ? { ...f, textContent: String(reader.result || ''), loading: false, progress: 100 } : f
-              )
-            );
-          };
-          reader.readAsText(file);
-        }
-      }
-      event.target.value = '';
-    },
-    [currentSessionId, token, setSessions]
-  );
-
-  const handlePaste = useCallback(async (e: React.ClipboardEvent) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    for (const item of Array.from(items)) {
-      if (item.type.startsWith('image/')) {
-        const blob = item.getAsFile();
-        if (!blob) continue;
-        const id = `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
-        const reader = new FileReader();
-        reader.onload = () => {
+        } else if (isText) {
+          const textContent = await file.text();
           setFiles((prev) => [
             ...prev,
-            {
-              id,
-              name: `pasted-image-${Date.now()}.png`,
-              type: blob.type,
-              size: blob.size,
-              dataUrl: String(reader.result || ''),
-              loading: false,
-              progress: 100,
-            },
+            { id: fileId, name: file.name, type: file.type || 'text/plain', size: file.size, textContent },
           ]);
-        };
-        reader.readAsDataURL(blob);
+        } else {
+          setError(`暂不支持的文件类型: ${file.name}`);
+        }
       }
-    }
-  }, []);
-
-  // Message actions
-  const handleCopyMessage = useCallback(async (content: string) => {
-    await copyToClipboard(content).catch(() => {});
-    setSnackbar({ open: true, message: t('common.copied', '已复制') });
-  }, [t]);
-
-  const handleDeleteMessage = useCallback(
-    async (index: number) => {
-      if (!currentSession || isReadOnly) return;
-      const next = currentSession.messages.filter((_, i) => i !== index);
-      await updateSession(currentSession.id, { messages: next });
     },
-    [currentSession, isReadOnly, updateSession]
+    [token]
   );
 
-  const handleCompress = useCallback(async () => {
-    if (!currentSession || !token) return;
-    setCompressing(true);
-    try {
-      if (currentSession.messages.length < 4) return;
-      const keepCount = 4;
-      const toCompress = currentSession.messages.slice(0, -keepCount);
-      const toKeep = currentSession.messages.slice(-keepCount);
-      const compressedContent = toCompress
-        .filter((m) => m.role !== 'system')
-        .map((m) => `${m.role === 'user' ? '用户' : 'AI'}: ${m.content.substring(0, 500)}`)
-        .join('\n---\n');
+  const handleChooseFiles = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      if (e.target.files && e.target.files.length > 0) {
+        void processFiles(e.target.files);
+      }
+      e.target.value = '';
+    },
+    [processFiles]
+  );
 
-      const summaryMessage: ChatMessage = {
-        role: 'system',
-        content: `以下是该对话前 ${toCompress.length} 条消息的摘要，供 AI 参考上下文（无需回应，仅作上下文提示）：\n\n${compressedContent}`,
-        timestamp: Date.now(),
-      };
-      await updateSession(currentSession.id, { messages: [summaryMessage, ...toKeep] });
-      setSnackbar({ open: true, message: t('chat.compressed', '上下文已压缩') });
-    } catch (err) {
-      console.error('Failed to compress:', err);
-    } finally {
-      setCompressing(false);
-    }
-  }, [currentSession, token, updateSession, t]);
+  const handlePaste = useCallback(
+    (e: React.ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const pastedFiles: File[] = [];
+      for (const item of Array.from(items)) {
+        if (item.kind === 'file') {
+          const f = item.getAsFile();
+          if (f) pastedFiles.push(f);
+        }
+      }
+      if (pastedFiles.length > 0) {
+        void processFiles(pastedFiles);
+      }
+    },
+    [processFiles]
+  );
 
-  const reconnectingSessionRef = useRef<string | null>(null);
-
-  const handlePauseStream = useCallback(() => {
-    if (currentSessionId && token) {
-      fetch(`/api/chat/sessions/${currentSessionId}/stop`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      }).catch(() => {});
-    }
-    if (abortController) {
-      userCancelledRef.current = true;
-      abortController.abort();
-      setAbortController(null);
-      setLoading(false);
-    }
-  }, [abortController, currentSessionId, token]);
-
-  const handleAddToQueue = useCallback(() => {
-    if (!input.trim() && files.length === 0) return;
-    setMessageQueue((prev) => [...prev, { input, files }]);
-    setInput('');
-    setFiles([]);
-  }, [input, files]);
-
+  // Fork public session
   const handleForkSession = useCallback(
     async (upToIndex?: number) => {
       if (!currentSession) return;
@@ -646,7 +524,7 @@ export function UserChatPage() {
       }
       if (forking) return;
       setForking(true);
-      setSnackbar({ open: true, message: '正在 Fork 会话（包含工作区文件），这可能需要一些时间…' });
+      showToast('正在 Fork 会话（包含工作区文件），这可能需要一些时间…');
       try {
         const res = await fetch(`/api/session/${currentSession.id}/fork`, {
           method: 'POST',
@@ -662,7 +540,7 @@ export function UserChatPage() {
         }
         setSessions((prev) => [data, ...prev.filter((s) => s.id !== data.id)]);
         setCurrentSessionId(data.id);
-        setSnackbar({ open: true, message: 'Fork 成功，已切换到你的新会话' });
+        showToast('Fork 成功，已切换到你的新会话');
         navigate(`/chat/session/${data.id}`, { replace: true });
       } catch (err: any) {
         setError(err.message || 'Fork 会话失败');
@@ -670,10 +548,32 @@ export function UserChatPage() {
         setForking(false);
       }
     },
-    [currentSession, token, forking, navigate, setSessions, setCurrentSessionId]
+    [currentSession, token, forking, navigate, setSessions, setCurrentSessionId, showToast]
   );
 
-  // Send message (supports overrideBaseMessages for immediate regenerate / edit-rollback)
+  // Pause / Stop server-side generation
+  const handlePauseStream = useCallback(() => {
+    if (currentSessionId && token) {
+      fetch(`/api/chat/sessions/${currentSessionId}/stop`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => {});
+    }
+    if (abortController) {
+      abortController.abort();
+      setAbortController(null);
+      setLoading(false);
+    }
+  }, [abortController, currentSessionId, token]);
+
+  const handleAddToQueue = useCallback(() => {
+    if (!input.trim() && files.length === 0) return;
+    setMessageQueue((prev) => [...prev, { input, files }]);
+    setInput('');
+    setFiles([]);
+  }, [input, files]);
+
+  // Send message (server computes and persists ALL metrics & messages)
   const sendMessage = useCallback(
     async (overrideInput?: string, overrideFiles?: UploadedFile[], overrideBaseMessages?: ChatMessage[]) => {
       const textToSend = overrideInput !== undefined ? overrideInput : input;
@@ -695,11 +595,19 @@ export function UserChatPage() {
       }
 
       const baseMessages = overrideBaseMessages !== undefined ? overrideBaseMessages : (targetSession.messages || []);
+      const userFilesMeta = filesToSend.map((f) => ({
+        id: f.id,
+        name: f.name,
+        type: f.type,
+        size: f.size,
+        dataUrl: f.dataUrl,
+        attachmentId: f.attachmentId,
+      }));
       const userMessage: ChatMessage = {
         role: 'user',
         content: textToSend.trim(),
         timestamp: Date.now(),
-        files: filesToSend.length > 0 ? [...filesToSend] : undefined,
+        files: userFilesMeta.length > 0 ? userFilesMeta : undefined,
       };
 
       const sessionId = targetSession.id;
@@ -713,11 +621,18 @@ export function UserChatPage() {
             model: activeModelId,
             messages: [
               ...allMessages,
-              { role: 'assistant' as const, content: '', timestamp: Date.now(), _isStreaming: true },
+              {
+                role: 'assistant' as const,
+                content: '',
+                timestamp: Date.now(),
+                model: activeModelId,
+                apiType: targetSession!.apiType || 'openai-chat',
+                _isStreaming: true,
+              },
             ],
             updatedAt: Date.now(),
           };
-          if (s.messages.length === 0 && textToSend.trim()) {
+          if (baseMessages.length === 0 && textToSend.trim() && (!s.title || s.title === '新对话')) {
             updated.title = textToSend.trim().slice(0, 32) + (textToSend.trim().length > 32 ? '...' : '');
           }
           return updated;
@@ -729,14 +644,11 @@ export function UserChatPage() {
       setError('');
       setLoading(true);
       setIsUserNearBottom(true);
-      streamContentRef.current = '';
-      reasoningContentRef.current = '';
 
       const controller = new AbortController();
       setAbortController(controller);
       const timeoutSec = targetSession.timeout || DEFAULT_TIMEOUT;
       const timeoutId = window.setTimeout(() => controller.abort(), timeoutSec * 1000);
-      const requestStartAt = Date.now();
 
       try {
         const historyMessages = baseMessages
@@ -751,319 +663,136 @@ export function UserChatPage() {
                 content: m.content ? `${m.content}\n\n${toolSummary}` : toolSummary,
               };
             }
-            return {
-              role: m.role,
-              content: m.content,
-            };
+            return { role: m.role, content: m.content };
           });
 
-        let currentUserContent: any = userMessage.content;
-        if (filesToSend.length > 0) {
-          const contentArray: any[] = [{ type: 'text', text: userMessage.content }];
-          for (const f of filesToSend) {
-            if (f.dataUrl) {
-              contentArray.push({ type: 'image_url', image_url: { url: f.dataUrl } });
-            } else if (f.textContent) {
-              contentArray.push({
-                type: 'text',
-                text: `[文件: ${f.name}]\n\`\`\`\n${f.textContent}\n\`\`\``,
-              });
-            }
-          }
-          currentUserContent = contentArray;
+        // Build current user payload (with images / text files)
+        const imageFiles = filesToSend.filter((f) => f.type.startsWith('image/') && f.dataUrl);
+        const textFiles = filesToSend.filter((f) => f.textContent !== undefined);
+        let finalUserText = textToSend.trim();
+        if (textFiles.length > 0) {
+          const attached = textFiles
+            .map((f) => `\n\n--- File: ${f.name} ---\n\`\`\`\n${f.textContent}\n\`\`\``)
+            .join('');
+          finalUserText = `${finalUserText}${attached}`.trim();
         }
+        const userPayloadContent: any =
+          imageFiles.length > 0
+            ? [
+                ...(finalUserText ? [{ type: 'text', text: finalUserText }] : []),
+                ...imageFiles.map((f) => ({ type: 'image_url', image_url: { url: f.dataUrl } })),
+              ]
+            : finalUserText;
 
-        const messagesToSend = [
-          { role: 'system', content: sessionParams.systemPrompt || DEFAULT_SYSTEM_PROMPT },
-          ...historyMessages,
-          { role: 'user' as const, content: currentUserContent },
-        ];
-
-        const sessionModel = models.find((m) => m.id === activeModelId);
-        if (sessionModel?.context_length) {
-          let totalTokens = estimateMessagesTokens(messagesToSend);
-          while (totalTokens > sessionModel.context_length * 0.9 && messagesToSend.length > 2) {
-            messagesToSend.splice(1, 1);
-            totalTokens = estimateMessagesTokens(messagesToSend);
-          }
+        const apiMessages: any[] = [];
+        if (sessionParams.systemPrompt?.trim()) {
+          apiMessages.push({ role: 'system', content: sessionParams.systemPrompt.trim() });
         }
+        apiMessages.push(...historyMessages, { role: 'user', content: userPayloadContent });
 
-        const body: Record<string, any> = {
+        const reqBody: any = {
           model: activeModelId,
-          apiType: targetSession.apiType || 'openai-chat',
-          messages: messagesToSend,
+          messages: apiMessages,
           stream: sessionParams.stream,
           sessionId,
+          baseMessageCount: baseMessages.length,
+          userDisplayText: textToSend.trim(),
+          userFiles: userFilesMeta.length > 0 ? userFilesMeta : undefined,
+          apiType: targetSession.apiType || 'openai-chat',
           temperature: sessionParams.temperature,
           top_p: sessionParams.topP,
-          ...(sessionParams.maxTokens > 0 ? { max_tokens: sessionParams.maxTokens } : {}),
-          thinking: sessionParams.thinking,
           enableBuiltinTools: sessionParams.enableBuiltinTools,
+          thinking: sessionParams.thinking,
+          reasoningEffort: sessionParams.reasoningEffort,
         };
-        if (sessionParams.thinking) {
-          body.reasoningEffort = sessionParams.reasoningEffort;
+        if (sessionParams.maxTokens > 0) {
+          reqBody.max_tokens = sessionParams.maxTokens;
         }
 
-        const response = await fetch('/api/chat', {
+        const res = await fetch('/api/chat', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
           },
-          body: JSON.stringify(body),
+          body: JSON.stringify(reqBody),
           signal: controller.signal,
         });
 
-        clearTimeout(timeoutId);
-
-        if (!response.ok) {
-          const errorData = await response.json().catch(() => ({}));
-          throw new Error(errorData.error?.message || `请求失败 (HTTP ${response.status})`);
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          throw new Error(errData?.error?.message || `HTTP ${res.status}`);
         }
 
-        if (sessionParams.stream && response.body) {
-          const reader = response.body.getReader();
-          const decoder = new TextDecoder();
-          const toolCalls: ToolCall[] = [];
-
-          const promptBaseTokens = estimateMessagesTokens(messagesToSend);
-          const updateContent = () => {
-            const elapsedSec = Math.max((Date.now() - requestStartAt) / 1000, 0.1);
-            const outputToks = estimateTokens(streamContentRef.current + reasoningContentRef.current);
-            const liveTokPerSec = outputToks > 0 ? Number((outputToks / elapsedSec).toFixed(1)) : undefined;
-            const liveCtxToks = promptBaseTokens + outputToks;
-
+        if (sessionParams.stream && res.body) {
+          await consumeChatSseStream(res.body, {}, (streamState) => {
             setSessions((prev) =>
               prev.map((s) => {
                 if (s.id !== sessionId) return s;
                 const messages = [...s.messages];
-                const lastIndex = messages.length - 1;
-                if (messages[lastIndex]) {
-                  const msg: any = { ...messages[lastIndex] };
-                  msg.content = streamContentRef.current;
-                  if (toolCalls.length > 0) msg.toolCalls = [...toolCalls];
-                  if (reasoningContentRef.current) msg.reasoning_content = reasoningContentRef.current;
-                  if (liveTokPerSec !== undefined) msg.tokensPerSecond = liveTokPerSec;
-                  msg.contextTokens = liveCtxToks;
-                  messages[lastIndex] = msg;
+                const lastIdx = messages.length - 1;
+                if (lastIdx >= 0 && messages[lastIdx]?.role === 'assistant') {
+                  messages[lastIdx] = applyStreamStateToMessage(messages[lastIdx], streamState);
                 }
                 return { ...s, messages };
               })
             );
-          };
-
-          const throttledUpdate = () => {
-            if (streamUpdateTimeoutRef.current === null) {
-              streamUpdateTimeoutRef.current = window.setTimeout(() => {
-                updateContent();
-                streamUpdateTimeoutRef.current = null;
-              }, 30);
-            }
-          };
-
-          let buffer = '';
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split('\n');
-            buffer = lines.pop() || '';
-
-            for (const line of lines) {
-              if (!line.startsWith('data: ')) continue;
-              const data = line.slice(6);
-              if (data === '[DONE]') continue;
-
-              try {
-                const parsed = JSON.parse(data);
-                const delta = parsed.choices?.[0]?.delta;
-                if (!delta) continue;
-
-                if (delta.reasoning_content) {
-                  reasoningContentRef.current += delta.reasoning_content;
-                  throttledUpdate();
-                }
-                if (delta.content) {
-                  streamContentRef.current += delta.content;
-                  throttledUpdate();
-                }
-                if (delta.tool_calls) {
-                  for (const tc of delta.tool_calls) {
-                    const idx = tc.index ?? toolCalls.length;
-                    let existing = toolCalls.find((item) => item._idx === idx);
-                    if (!existing && tc.function?.name) {
-                      existing = toolCalls.find((item) => item.name === tc.function.name && !item.status);
-                    }
-                    if (existing) {
-                      if (tc.function?.arguments) existing.arguments += tc.function.arguments;
-                      if (tc.function?.name) existing.name = tc.function.name;
-                      if (tc.id) existing.id = tc.id;
-                    } else {
-                      toolCalls.push({
-                        id: tc.id || `tc_${idx}`,
-                        name: tc.function?.name || '',
-                        arguments: tc.function?.arguments || '',
-                        _idx: idx,
-                      });
-                    }
-                  }
-                  throttledUpdate();
-                }
-                if ((delta as any).tool_progress) {
-                  const tp = (delta as any).tool_progress;
-                  const existing = toolCalls.find((item) => item.id === tp.tool_call_id);
-                  if (existing) {
-                    existing.status = tp.status;
-                    if (tp.status === 'completed' && tp.result !== undefined) {
-                      existing.result = tp.result;
-                    }
-                  } else {
-                    toolCalls.push({
-                      id: tp.tool_call_id,
-                      name: tp.name || '',
-                      arguments: '',
-                      status: tp.status,
-                      result: tp.status === 'completed' ? tp.result : undefined,
-                      _idx: toolCalls.length,
-                    });
-                  }
-                  throttledUpdate();
-                }
-              } catch {
-                // ignore malformed chunk
-              }
-            }
-          }
-
-          if (streamUpdateTimeoutRef.current !== null) {
-            clearTimeout(streamUpdateTimeoutRef.current);
-            streamUpdateTimeoutRef.current = null;
-          }
-
-          const elapsedSec = Math.max((Date.now() - requestStartAt) / 1000, 0.1);
-          const outputToks = estimateTokens(streamContentRef.current + reasoningContentRef.current);
-          const tokPerSec = Number((outputToks / elapsedSec).toFixed(1));
-          const ctxToks = estimateMessagesTokens(messagesToSend) + outputToks;
-
-          const finalMessages = await new Promise<any[]>((resolve) => {
-            setSessions((prev) => {
-              const target = prev.find((s) => s.id === sessionId);
-              if (!target) {
-                resolve([]);
-                return prev;
-              }
-              const messages = [...target.messages];
-              const lastIndex = messages.length - 1;
-              if (messages[lastIndex]) {
-                messages[lastIndex] = {
-                  ...messages[lastIndex],
-                  content: streamContentRef.current,
-                  toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-                  model: activeModelId,
-                  apiType: targetSession.apiType || 'openai-chat',
-                  tokensPerSecond: tokPerSec,
-                  contextTokens: ctxToks,
-                  reasoning_content: reasoningContentRef.current || undefined,
-                  _isStreaming: undefined,
-                };
-              }
-              resolve(messages);
-              return prev.map((s) => (s.id === sessionId ? { ...s, messages } : s));
-            });
           });
 
-          if (finalMessages.length > 0) {
-            updateSession(sessionId, { messages: finalMessages }).catch(() => {});
+          // Sync authoritative persisted session from server (includes final metrics & workspace fileTree)
+          const fresh = await loadSessionFromServer(sessionId);
+          if (fresh) {
+            setSessions((prev) => prev.map((s) => (s.id === sessionId ? fresh : s)));
           }
-          loadSessionFromServer(sessionId).then((data) => {
-            if (data?.fileTree && data.fileTree.length > 0) {
-              setSessions((prev) =>
-                prev.map((s) => (s.id === sessionId ? { ...s, fileTree: data.fileTree } : s))
-              );
-            }
-          });
         } else {
-          const data = await response.json();
-          const assistantMessage = data.choices?.[0]?.message || {};
-          const elapsedSec = Math.max((Date.now() - requestStartAt) / 1000, 0.1);
-          const outText = assistantMessage.content || '';
-          const outputToks = data.usage?.completion_tokens ?? estimateTokens(outText);
-          const tokPerSec = Number((outputToks / elapsedSec).toFixed(1));
-          const ctxToks = data.usage?.total_tokens ?? (estimateMessagesTokens(messagesToSend) + outputToks);
-
-          const nonStreamMessages = await new Promise<any[]>((resolve) => {
-            setSessions((prev) => {
-              const target = prev.find((s) => s.id === sessionId);
-              if (!target) {
-                resolve([]);
-                return prev;
-              }
-              const messages = [...target.messages];
-              const lastIndex = messages.length - 1;
-              if (messages[lastIndex]) {
-                messages[lastIndex] = {
-                  ...messages[lastIndex],
-                  content: outText,
-                  toolCalls: assistantMessage.tool_calls?.map((tc: any) => ({
-                    id: tc.id,
-                    name: tc.function?.name || '',
-                    arguments: tc.function?.arguments || '',
-                  })),
-                  model: activeModelId,
-                  apiType: targetSession.apiType || 'openai-chat',
-                  tokensPerSecond: tokPerSec,
-                  contextTokens: ctxToks,
-                  usage: data.usage,
-                  reasoning_content: assistantMessage.reasoning_content,
+          const data = await res.json();
+          const msg = data.choices?.[0]?.message;
+          const sm = data.server_metrics;
+          setSessions((prev) =>
+            prev.map((s) => {
+              if (s.id !== sessionId) return s;
+              const messages = [...s.messages];
+              const lastIdx = messages.length - 1;
+              if (lastIdx >= 0 && messages[lastIdx]?.role === 'assistant') {
+                messages[lastIdx] = {
+                  ...messages[lastIdx],
+                  content: typeof msg?.content === 'string' ? msg.content : JSON.stringify(msg?.content || ''),
+                  reasoning_content: msg?.reasoning_content || undefined,
+                  avgTokensPerSecond: sm?.avgTokensPerSecond,
+                  tokensPerSecond: sm?.avgTokensPerSecond,
+                  contextTokens: sm?.contextTokens ?? data.usage?.total_tokens,
+                  durationMs: sm?.durationMs,
+                  usage: sm?.usage ?? data.usage,
                   _isStreaming: undefined,
                 };
               }
-              resolve(messages);
-              return prev.map((s) =>
-                s.id === sessionId ? { ...s, messages, updatedAt: Date.now() } : s
-              );
-            });
-          });
-          if (nonStreamMessages.length > 0) {
-            updateSession(sessionId, { messages: nonStreamMessages }).catch(() => {});
-          }
+              return { ...s, messages };
+            })
+          );
         }
       } catch (err: any) {
-        clearTimeout(timeoutId);
-        const errorMessage =
-          err.name === 'AbortError'
-            ? userCancelledRef.current
-              ? t('chat.cancelled', '用户取消了响应')
-              : `请求超时（${timeoutSec}秒）`
-            : err.message || 'Failed to send message';
-
-        const errorMessages = await new Promise<any[]>((resolve) => {
-          setSessions((prev) => {
-            const target = prev.find((s) => s.id === sessionId);
-            if (!target) {
-              resolve([]);
-              return prev;
-            }
-            const messages = [...target.messages];
-            if (messages.length > 0 && messages[messages.length - 1].role === 'assistant') {
-              messages[messages.length - 1] = {
-                ...messages[messages.length - 1],
-                content: `❌ **错误**: ${errorMessage}`,
-                _isStreaming: undefined,
-              };
-            }
-            resolve(messages);
-            return prev.map((s) => (s.id === sessionId ? { ...s, messages } : s));
-          });
-        });
-
-        if (errorMessages.length > 0) {
-          updateSession(sessionId, { messages: errorMessages }).catch(() => {});
+        if (err?.name !== 'AbortError') {
+          setError(err?.message || '发送消息失败');
+          setSessions((prev) =>
+            prev.map((s) => {
+              if (s.id !== sessionId) return s;
+              const messages = [...s.messages];
+              const lastIdx = messages.length - 1;
+              if (lastIdx >= 0 && messages[lastIdx]?._isStreaming) {
+                messages[lastIdx] = {
+                  ...messages[lastIdx],
+                  content: messages[lastIdx].content || `❌ ${err?.message || '请求失败'}`,
+                  _isStreaming: undefined,
+                };
+              }
+              return { ...s, messages };
+            })
+          );
         }
       } finally {
+        window.clearTimeout(timeoutId);
         setLoading(false);
         setAbortController(null);
-        userCancelledRef.current = false;
       }
     },
     [
@@ -1071,62 +800,23 @@ export function UserChatPage() {
       files,
       token,
       currentSession,
-      models,
-      sessionParams,
       createNewSession,
       navigate,
+      models,
       setSessions,
-      updateSession,
+      sessionParams,
       loadSessionFromServer,
-      t,
     ]
   );
 
-  // Dequeue queued message when idle
+  // Drain message queue when stream completes
   useEffect(() => {
-    if (!loading && messageQueue.length > 0 && currentSessionId) {
-      const next = messageQueue[0];
-      setMessageQueue((prev) => prev.slice(1));
-      sendMessage(next.input, next.files);
+    if (!loading && messageQueue.length > 0) {
+      const [next, ...rest] = messageQueue;
+      setMessageQueue(rest);
+      void sendMessage(next.input, next.files);
     }
-  }, [loading, messageQueue, currentSessionId, sendMessage]);
-
-  const handleSaveEditedMessage = useCallback(async () => {
-    if (!currentSession || !editMessageState) return;
-    const editedText = editMessageState.content.trim();
-    if (!editedText) return;
-    const truncatedBefore = currentSession.messages.slice(0, editMessageState.index);
-    const originalMsg = currentSession.messages[editMessageState.index];
-    setEditMessageState(null);
-    await sendMessage(editedText, (originalMsg?.files as UploadedFile[]) || [], truncatedBefore);
-  }, [currentSession, editMessageState, sendMessage]);
-
-  const handleResendMessage = useCallback(
-    async (message: ChatMessage, index: number) => {
-      if (!currentSession || isReadOnly || loading) return;
-      const truncatedBefore = currentSession.messages.slice(0, index);
-      await sendMessage(message.content, (message.files as UploadedFile[]) || [], truncatedBefore);
-    },
-    [currentSession, isReadOnly, loading, sendMessage]
-  );
-
-  const handleRegenerateAssistant = useCallback(
-    async (assistantIndex: number) => {
-      if (!currentSession || isReadOnly || loading) return;
-      let userIdx = -1;
-      for (let i = assistantIndex - 1; i >= 0; i--) {
-        if (currentSession.messages[i]?.role === 'user') {
-          userIdx = i;
-          break;
-        }
-      }
-      if (userIdx === -1) return;
-      const userMsg = currentSession.messages[userIdx];
-      const truncatedBefore = currentSession.messages.slice(0, userIdx);
-      await sendMessage(userMsg.content, (userMsg.files as UploadedFile[]) || [], truncatedBefore);
-    },
-    [currentSession, isReadOnly, loading, sendMessage]
-  );
+  }, [loading, messageQueue, sendMessage]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -1135,33 +825,109 @@ export function UserChatPage() {
         if (loading) {
           handleAddToQueue();
         } else {
-          sendMessage();
+          void sendMessage();
         }
       }
     },
     [loading, handleAddToQueue, sendMessage]
   );
 
-  const currentModelObj = useMemo(
-    () => models.find((m) => m.id === currentSession?.model) || models[0],
-    [models, currentSession?.model]
+  // Message actions
+  const handleCopyMessage = useCallback(
+    async (content: string) => {
+      try {
+        await copyToClipboard(content);
+        showToast('已复制到剪贴板');
+      } catch {
+        // ignore
+      }
+    },
+    [showToast]
   );
 
-  const hasFileTree = Boolean(
-    currentSession && (currentSession as any).fileTree && (currentSession as any).fileTree.length > 0
+  const handleDeleteMessage = useCallback(
+    async (index: number) => {
+      if (!currentSession || isReadOnly) return;
+      const next = currentSession.messages.filter((_, i) => i !== index);
+      await updateSession(currentSession.id, { messages: next });
+    },
+    [currentSession, isReadOnly, updateSession]
   );
+
+  const handleResendMessage = useCallback(
+    (msg: ChatMessage, index: number) => {
+      if (!currentSession || isReadOnly || loading) return;
+      const baseMessages = currentSession.messages.slice(0, index);
+      void sendMessage(msg.content, (msg.files as any) || [], baseMessages);
+    },
+    [currentSession, isReadOnly, loading, sendMessage]
+  );
+
+  const handleRegenerateAssistant = useCallback(
+    (assistantIndex: number) => {
+      if (!currentSession || isReadOnly || loading) return;
+      for (let i = assistantIndex - 1; i >= 0; i--) {
+        if (currentSession.messages[i].role === 'user') {
+          const userMsg = currentSession.messages[i];
+          const baseMessages = currentSession.messages.slice(0, i);
+          void sendMessage(userMsg.content, (userMsg.files as any) || [], baseMessages);
+          return;
+        }
+      }
+    },
+    [currentSession, isReadOnly, loading, sendMessage]
+  );
+
+  const handleSaveEditedMessage = useCallback(async () => {
+    if (!editMessageState || !currentSession || isReadOnly) return;
+    const { index, content } = editMessageState;
+    const trimmed = content.trim();
+    if (!trimmed) return;
+    setEditMessageState(null);
+    const targetMsg = currentSession.messages[index];
+    if (targetMsg?.role === 'user') {
+      const baseMessages = currentSession.messages.slice(0, index);
+      void sendMessage(trimmed, (targetMsg.files as any) || [], baseMessages);
+    } else {
+      const next = currentSession.messages.map((m, i) => (i === index ? { ...m, content: trimmed } : m));
+      await updateSession(currentSession.id, { messages: next });
+    }
+  }, [editMessageState, currentSession, isReadOnly, sendMessage, updateSession]);
+
+  const handleCompress = useCallback(async () => {
+    if (!currentSession || !token) return;
+    setCompressing(true);
+    try {
+      if (currentSession.messages.length < 4) return;
+      const keepCount = 4;
+      const toCompress = currentSession.messages.slice(0, -keepCount);
+      const toKeep = currentSession.messages.slice(-keepCount);
+      const compressedContent = toCompress
+        .filter((m) => m.role !== 'system')
+        .map((m) => `${m.role === 'user' ? '用户' : 'AI'}: ${m.content.substring(0, 500)}`)
+        .join('\n---\n');
+
+      const summaryMessage: ChatMessage = {
+        role: 'system',
+        content: `以下是该对话前 ${toCompress.length} 条消息的摘要，供 AI 参考上下文（无需回应，仅作上下文提示）：\n\n${compressedContent}`,
+        timestamp: Date.now(),
+      };
+      await updateSession(currentSession.id, { messages: [summaryMessage, ...toKeep] });
+      showToast(t('chat.compressed', '上下文已压缩'));
+    } catch (err) {
+      console.error('Failed to compress:', err);
+    } finally {
+      setCompressing(false);
+    }
+  }, [currentSession, token, updateSession, showToast, t]);
 
   return (
     <>
       <GlobalStyles
         styles={{
           ...(theme.palette.mode === 'light'
-            ? {
-                '.hljs': { color: '#24292e', background: 'transparent' },
-              }
-            : {
-                '.hljs': { background: 'transparent' },
-              }),
+            ? { '.hljs': { color: '#24292e', background: 'transparent' } }
+            : { '.hljs': { background: 'transparent' } }),
         }}
       />
 
@@ -1175,33 +941,37 @@ export function UserChatPage() {
           bgcolor: theme.palette.background.default,
         }}
       >
-        {/* Material You MD3 Left Navigation Drawer on Desktop */}
+        {/* Material You MD3 Collapsible Left Navigation Drawer on Desktop */}
         {!isMobile && (
           <Box
             sx={{
-              width: 280,
+              width: sidebarCollapsed ? 0 : 276,
               flexShrink: 0,
-              borderRight: `1px solid ${theme.palette.outlineVariant}`,
+              overflow: 'hidden',
+              borderRight: sidebarCollapsed ? 'none' : `1px solid ${theme.palette.outlineVariant}`,
               bgcolor: theme.palette.surfaceContainerLow,
               height: '100%',
+              transition: 'width 0.22s cubic-bezier(0.2, 0, 0, 1)',
             }}
           >
-            <ChatSidebar
-              sessions={sessions as ChatSession[]}
-              currentSessionId={currentSessionId}
-              onSelectSession={(id) => {
-                setCurrentSessionId(id);
-                navigate(`/chat/session/${id}`, { replace: true });
-              }}
-              onCreateSession={handleCreateNewSession}
-              onDeleteSession={handleDeleteSession}
-              onOpenMenu={(id, anchor) => {
-                setSelectedSessionId(id);
-                setMenuAnchor(anchor);
-              }}
-              onOpenSettings={() => setSettingsOpen(true)}
-              settingsDisabled={!currentSession || isReadOnly}
-            />
+            <Box sx={{ width: 276, height: '100%' }}>
+              <ChatSidebar
+                sessions={sessions as ChatSession[]}
+                currentSessionId={currentSessionId}
+                onSelectSession={(id) => {
+                  setCurrentSessionId(id);
+                  navigate(`/chat/session/${id}`, { replace: true });
+                }}
+                onCreateSession={handleCreateNewSession}
+                onDeleteSession={handleDeleteSession}
+                onOpenMenu={(id, anchor) => {
+                  setSelectedSessionId(id);
+                  setMenuAnchor(anchor);
+                }}
+                onOpenSettings={() => setSettingsOpen(true)}
+                settingsDisabled={!currentSession || isReadOnly}
+              />
+            </Box>
           </Box>
         )}
 
@@ -1223,68 +993,15 @@ export function UserChatPage() {
               alignItems: 'center',
               justifyContent: 'space-between',
               gap: 1.5,
-              px: { xs: 2, sm: 3 },
-              minHeight: 60,
+              px: { xs: 1.5, sm: 2.5 },
+              minHeight: 56,
               borderBottom: `1px solid ${theme.palette.outlineVariant}`,
-              bgcolor: theme.palette.surfaceContainerLow,
+              bgcolor: theme.palette.background.default,
               flexShrink: 0,
             }}
           >
-            <Stack direction="row" spacing={1.25} alignItems="center" sx={{ minWidth: 0 }}>
-              <Typography variant="subtitle1" noWrap sx={{ fontWeight: 600, color: 'text.primary', fontSize: '0.975rem' }}>
-                {currentSession?.title || t('chat.newSession', '新对话')}
-              </Typography>
-              {currentSession?.isPublic && (
-                <Chip
-                  size="small"
-                  icon={<Globe2 size={12} />}
-                  label={isReadOnly ? '只读公开' : '公开'}
-                  sx={{
-                    borderRadius: 999,
-                    bgcolor: theme.palette.secondaryContainer,
-                    color: theme.palette.onSecondaryContainer,
-                    border: 'none',
-                    fontWeight: 600,
-                    fontSize: '0.72rem',
-                  }}
-                />
-              )}
-            </Stack>
-
-            <Stack direction="row" spacing={0.75} alignItems="center">
-              {isMobile && (
-                <Button
-                  size="small"
-                  variant="contained"
-                  startIcon={<Plus size={15} />}
-                  onClick={handleCreateNewSession}
-                  sx={{
-                    borderRadius: 999,
-                    boxShadow: 'none',
-                    bgcolor: theme.palette.primaryContainer,
-                    color: theme.palette.onPrimaryContainer,
-                    '&:hover': { bgcolor: theme.palette.primaryContainer, boxShadow: 'none' },
-                  }}
-                >
-                  {t('chat.newSession', '新对话')}
-                </Button>
-              )}
-              <Tooltip title="对话设置">
-                <span>
-                  <IconButton
-                    size="small"
-                    onClick={() => setSettingsOpen(true)}
-                    disabled={!currentSession || isReadOnly}
-                    sx={{
-                      borderRadius: 999,
-                      '&:hover': { bgcolor: theme.palette.surfaceContainerHigh },
-                    }}
-                  >
-                    <Settings size={18} />
-                  </IconButton>
-                </span>
-              </Tooltip>
-              {isMobile && (
+            <Stack direction="row" spacing={1} alignItems="center" sx={{ minWidth: 0, flex: 1 }}>
+              {isMobile ? (
                 <IconButton
                   size="small"
                   onClick={() => setMobileDrawerOpen(true)}
@@ -1292,11 +1009,173 @@ export function UserChatPage() {
                 >
                   <MessageSquare size={18} />
                 </IconButton>
+              ) : (
+                <Tooltip title={sidebarCollapsed ? '展开对话列表' : '折叠对话列表'}>
+                  <IconButton
+                    size="small"
+                    onClick={toggleSidebarCollapsed}
+                    sx={{ borderRadius: 999, '&:hover': { bgcolor: theme.palette.surfaceContainerHigh } }}
+                  >
+                    {sidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+                  </IconButton>
+                </Tooltip>
+              )}
+              <Typography
+                variant="subtitle1"
+                noWrap
+                sx={{ fontWeight: 600, color: 'text.primary', fontSize: '0.95rem' }}
+              >
+                {currentSession?.title || t('chat.newSession', '新对话')}
+              </Typography>
+              {currentSession?.isPublic && isReadOnly && (
+                <Chip
+                  size="small"
+                  icon={<Globe2 size={12} />}
+                  label="公开只读"
+                  sx={{
+                    borderRadius: 999,
+                    bgcolor: theme.palette.secondaryContainer,
+                    color: theme.palette.onSecondaryContainer,
+                    fontWeight: 600,
+                    fontSize: '0.72rem',
+                  }}
+                />
+              )}
+            </Stack>
+
+            <Stack direction="row" spacing={0.75} alignItems="center" sx={{ flexShrink: 0 }}>
+              {/* Owner Public / Share Controls */}
+              {currentSession && !isReadOnly && (
+                <>
+                  <Tooltip title={currentSession.isPublic ? '点击设为私密' : '点击公开此会话并复制分享链接'}>
+                    <Button
+                      size="small"
+                      variant={currentSession.isPublic ? 'contained' : 'outlined'}
+                      disabled={togglingPublic}
+                      startIcon={currentSession.isPublic ? <Globe2 size={14} /> : <Lock size={14} />}
+                      onClick={handleTogglePublic}
+                      sx={{
+                        borderRadius: 999,
+                        px: 1.5,
+                        height: 32,
+                        fontSize: '0.76rem',
+                        fontWeight: 600,
+                        boxShadow: 'none',
+                        ...(currentSession.isPublic
+                          ? {
+                              bgcolor: theme.palette.secondaryContainer,
+                              color: theme.palette.onSecondaryContainer,
+                              '&:hover': { bgcolor: theme.palette.secondaryContainer, filter: 'brightness(0.95)', boxShadow: 'none' },
+                            }
+                          : {
+                              borderColor: theme.palette.outlineVariant,
+                              color: 'text.secondary',
+                              '&:hover': { bgcolor: theme.palette.surfaceContainerHigh, borderColor: theme.palette.outline },
+                            }),
+                      }}
+                    >
+                      {currentSession.isPublic ? '已公开' : '公开分享'}
+                    </Button>
+                  </Tooltip>
+
+                  {currentSession.isPublic && (
+                    <Tooltip title="复制分享链接">
+                      <IconButton
+                        size="small"
+                        onClick={handleCopyShareLink}
+                        sx={{ borderRadius: 999, '&:hover': { bgcolor: theme.palette.surfaceContainerHigh } }}
+                      >
+                        <Link2 size={16} />
+                      </IconButton>
+                    </Tooltip>
+                  )}
+                </>
+              )}
+
+              {/* Read-Only Visitor Fork Button */}
+              {currentSession && isReadOnly && (
+                <Button
+                  size="small"
+                  variant="contained"
+                  disabled={forking}
+                  startIcon={<GitFork size={14} />}
+                  onClick={() => handleForkSession()}
+                  sx={{
+                    borderRadius: 999,
+                    px: 1.75,
+                    height: 32,
+                    fontSize: '0.78rem',
+                    fontWeight: 600,
+                    boxShadow: 'none',
+                    bgcolor: theme.palette.primaryContainer,
+                    color: theme.palette.onPrimaryContainer,
+                    '&:hover': { bgcolor: theme.palette.primaryContainer, filter: 'brightness(0.95)', boxShadow: 'none' },
+                  }}
+                >
+                  {forking ? 'Fork 中...' : 'Fork 会话'}
+                </Button>
+              )}
+
+              {userTurnAnchors.length >= 2 && (
+                <Tooltip title="快速跳转对话轮次">
+                  <IconButton
+                    size="small"
+                    onClick={(e) => setQuickJumpAnchor(e.currentTarget)}
+                    sx={{ borderRadius: 999, '&:hover': { bgcolor: theme.palette.surfaceContainerHigh } }}
+                  >
+                    <ListTree size={17} />
+                  </IconButton>
+                </Tooltip>
+              )}
+
+              {hasFileTree && (
+                <Tooltip title={workspaceOpen ? '收起工作区' : '展开工作区'}>
+                  <IconButton
+                    size="small"
+                    onClick={() => setWorkspaceOpen((v) => !v)}
+                    sx={{
+                      display: { xs: 'none', lg: 'inline-flex' },
+                      borderRadius: 999,
+                      '&:hover': { bgcolor: theme.palette.surfaceContainerHigh },
+                    }}
+                  >
+                    {workspaceOpen ? <PanelRightClose size={17} /> : <PanelRight size={17} />}
+                  </IconButton>
+                </Tooltip>
+              )}
+
+              {isMobile && !isReadOnly && (
+                <IconButton
+                  size="small"
+                  onClick={handleCreateNewSession}
+                  sx={{
+                    borderRadius: 999,
+                    bgcolor: theme.palette.primaryContainer,
+                    color: theme.palette.onPrimaryContainer,
+                  }}
+                >
+                  <Plus size={17} />
+                </IconButton>
+              )}
+
+              {!isReadOnly && (
+                <Tooltip title="对话设置">
+                  <span>
+                    <IconButton
+                      size="small"
+                      onClick={() => setSettingsOpen(true)}
+                      disabled={!currentSession}
+                      sx={{ borderRadius: 999, '&:hover': { bgcolor: theme.palette.surfaceContainerHigh } }}
+                    >
+                      <Settings size={17} />
+                    </IconButton>
+                  </span>
+                </Tooltip>
               )}
             </Stack>
           </Box>
 
-          {/* Messages Scroll Container */}
+          {/* Messages Scroll Area */}
           <Box
             ref={messageContainerRef}
             onScroll={handleScrollMessages}
@@ -1304,7 +1183,7 @@ export function UserChatPage() {
               flex: 1,
               minHeight: 0,
               overflowY: 'auto',
-              py: 2.5,
+              py: 3,
             }}
           >
             {sessionFetching ? (
@@ -1318,6 +1197,7 @@ export function UserChatPage() {
                   gap: 1.5,
                 }}
               >
+                <CircularProgress size={24} />
                 <Typography variant="body2" color="text.secondary">
                   正在加载会话...
                 </Typography>
@@ -1342,7 +1222,7 @@ export function UserChatPage() {
                 <Typography variant="body2" color="text.secondary">
                   该分享链接无效，或会话已被设为私密。
                 </Typography>
-                <Button variant="contained" size="small" onClick={() => navigate('/models')}>
+                <Button variant="contained" size="small" onClick={() => navigate('/models')} sx={{ borderRadius: 999 }}>
                   返回模型广场
                 </Button>
               </Box>
@@ -1360,8 +1240,8 @@ export function UserChatPage() {
               >
                 <Box
                   sx={{
-                    width: 60,
-                    height: 60,
+                    width: 56,
+                    height: 56,
                     borderRadius: 4,
                     bgcolor: theme.palette.primaryContainer,
                     color: theme.palette.onPrimaryContainer,
@@ -1371,13 +1251,13 @@ export function UserChatPage() {
                     mb: 2,
                   }}
                 >
-                  <Sparkles size={28} />
+                  <Sparkles size={26} />
                 </Box>
-                <Typography variant="h5" sx={{ fontWeight: 700, mb: 1 }}>
+                <Typography variant="h5" sx={{ fontWeight: 700, mb: 0.75 }}>
                   {user ? `你好，${user.username}` : 'Phantom Mock Chat'}
                 </Typography>
                 <Typography variant="body2" color="text.secondary" sx={{ maxWidth: 460, mb: 3 }}>
-                  选择模型并输入消息开始对话，支持深度思考、工具调用、代码工作区与文件上传。
+                  选择模型并输入消息开始对话，支持深度思考、工具调用、代码工作区与后台持久生成。
                 </Typography>
                 <Stack direction="row" spacing={1} flexWrap="wrap" justifyContent="center" useFlexGap>
                   {[
@@ -1391,9 +1271,9 @@ export function UserChatPage() {
                       onClick={() => setInput(prompt)}
                       sx={{
                         cursor: 'pointer',
-                        borderRadius: 3,
+                        borderRadius: 999,
                         height: 36,
-                        px: 0.5,
+                        px: 0.75,
                         bgcolor: theme.palette.surfaceContainerLow,
                         border: `1px solid ${theme.palette.outlineVariant}`,
                         '&:hover': {
@@ -1407,29 +1287,31 @@ export function UserChatPage() {
                 </Stack>
               </Box>
             ) : (
-              <Box sx={{ maxWidth: 780, mx: 'auto', width: '100%' }}>
+              <Box sx={{ maxWidth: 820, mx: 'auto', width: '100%' }}>
                 {currentSession.messages.map((message, index) => {
                   const msgModelId = message.model || currentModelObj?.id;
                   const msgModelObj = models.find((m) => m.id === msgModelId);
                   return (
-                    <MessageBubble
-                      key={`${message.timestamp}-${index}`}
-                      message={message}
-                      fallbackModel={currentModelObj?.id}
-                      fallbackIcon={msgModelObj?.icon}
-                      isLoading={loading}
-                      isLastMessage={index === currentSession.messages.length - 1}
-                      isReadOnly={isReadOnly}
-                      isPublicSession={Boolean(currentSession.isPublic)}
-                      onCopy={() => handleCopyMessage(message.content)}
-                      onDelete={() => handleDeleteMessage(index)}
-                      onEdit={() => setEditMessageState({ index, content: message.content })}
-                      onResend={() => handleResendMessage(message, index)}
-                      onRegenerate={() => handleRegenerateAssistant(index)}
-                      onFork={() => handleForkSession(index)}
-                      onImagePreview={(url) => setImagePreviewUrl(url)}
-                      onInfo={() => setMessageInfo(message)}
-                    />
+                    <Box key={`${message.timestamp}-${index}`} id={`chat-msg-${index}`}>
+                      <MessageBubble
+                        message={message}
+                        fallbackModel={currentModelObj?.id}
+                        fallbackIcon={msgModelObj?.icon}
+                        contextLength={msgModelObj?.context_length ?? currentModelObj?.context_length}
+                        isLoading={loading}
+                        isLastMessage={index === currentSession.messages.length - 1}
+                        isReadOnly={isReadOnly}
+                        isPublicSession={Boolean(currentSession.isPublic)}
+                        onCopy={() => handleCopyMessage(message.content)}
+                        onDelete={() => handleDeleteMessage(index)}
+                        onEdit={() => setEditMessageState({ index, content: message.content })}
+                        onResend={() => handleResendMessage(message, index)}
+                        onRegenerate={() => handleRegenerateAssistant(index)}
+                        onFork={() => handleForkSession(index)}
+                        onImagePreview={(url) => setImagePreviewUrl(url)}
+                        onInfo={() => setMessageInfo(message)}
+                      />
+                    </Box>
                   );
                 })}
               </Box>
@@ -1458,7 +1340,7 @@ export function UserChatPage() {
 
           {/* Context Warning */}
           {currentSession && (
-            <Box sx={{ maxWidth: 920, width: '100%', mx: 'auto' }}>
+            <Box sx={{ maxWidth: 820, width: '100%', mx: 'auto' }}>
               <ContextWarningBar
                 messages={currentSession.messages}
                 contextLength={currentModelObj?.context_length}
@@ -1469,16 +1351,16 @@ export function UserChatPage() {
           )}
 
           {error && (
-            <Box sx={{ maxWidth: 920, width: '100%', mx: 'auto', px: { xs: 1.5, sm: 3 }, mb: 1 }}>
+            <Box sx={{ maxWidth: 820, width: '100%', mx: 'auto', px: { xs: 1.5, sm: 2.5 }, mb: 1 }}>
               <Alert severity="error" onClose={() => setError('')} sx={{ borderRadius: 3 }}>
                 {error}
               </Alert>
             </Box>
           )}
 
-          {/* Composer or Read-Only Banner with Fork Button */}
+          {/* Composer or Read-Only Banner */}
           {isReadOnly ? (
-            <Box sx={{ px: 3, pb: 2.5, maxWidth: 780, width: '100%', mx: 'auto' }}>
+            <Box sx={{ px: 3, pb: 2.5, maxWidth: 820, width: '100%', mx: 'auto' }}>
               <Alert
                 severity="info"
                 icon={<Lock size={18} />}
@@ -1490,6 +1372,7 @@ export function UserChatPage() {
                     startIcon={<GitFork size={14} />}
                     disabled={forking}
                     onClick={() => handleForkSession()}
+                    sx={{ borderRadius: 999, boxShadow: 'none' }}
                   >
                     {forking ? '正在 Fork...' : 'Fork 会话'}
                   </Button>
@@ -1505,7 +1388,7 @@ export function UserChatPage() {
               files={files}
               onChooseFiles={handleChooseFiles}
               onRemoveFile={(id) => setFiles((prev) => prev.filter((f) => f.id !== id))}
-              onSend={() => sendMessage()}
+              onSend={() => void sendMessage()}
               onAddToQueue={handleAddToQueue}
               onPause={handlePauseStream}
               onKeyDown={handleKeyDown}
@@ -1536,8 +1419,8 @@ export function UserChatPage() {
           )}
         </Box>
 
-        {/* Workspace Panel (when session has files) */}
-        {hasFileTree && currentSession && (
+        {/* Workspace Panel */}
+        {hasFileTree && workspaceOpen && currentSession && (
           <Box sx={{ display: { xs: 'none', lg: 'flex' }, flexShrink: 0, height: '100%' }}>
             <Box
               onMouseDown={handleWorkspaceResizeStart}
@@ -1562,15 +1445,14 @@ export function UserChatPage() {
             </Box>
           </Box>
         )}
-
       </Box>
 
       {/* Mobile Session Drawer */}
       <Drawer
-        anchor="right"
+        anchor="left"
         open={mobileDrawerOpen}
         onClose={() => setMobileDrawerOpen(false)}
-        PaperProps={{ sx: { width: '85%', maxWidth: 320 } }}
+        PaperProps={{ sx: { width: '82%', maxWidth: 300 } }}
       >
         <ChatSidebar
           sessions={sessions as ChatSession[]}
@@ -1586,15 +1468,51 @@ export function UserChatPage() {
             setSelectedSessionId(id);
             setMenuAnchor(anchor);
           }}
+          onOpenSettings={() => {
+            setMobileDrawerOpen(false);
+            setSettingsOpen(true);
+          }}
+          settingsDisabled={!currentSession || isReadOnly}
         />
       </Drawer>
 
-      {/* Model Selector Menu with ModelIcon + Name */}
+      {/* Conversation Quick Jump Menu (RikkaHub style) */}
+      <Menu
+        anchorEl={quickJumpAnchor}
+        open={Boolean(quickJumpAnchor)}
+        onClose={() => setQuickJumpAnchor(null)}
+        PaperProps={{ sx: { maxHeight: 360, width: 280, borderRadius: 3 } }}
+      >
+        <Typography variant="caption" sx={{ px: 2, py: 0.75, display: 'block', color: 'text.secondary', fontWeight: 600 }}>
+          对话目录（{userTurnAnchors.length} 轮）
+        </Typography>
+        <Divider />
+        {userTurnAnchors.map((item, n) => (
+          <MenuItem
+            key={item.idx}
+            onClick={() => {
+              setQuickJumpAnchor(null);
+              const el = document.getElementById(`chat-msg-${item.idx}`);
+              el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }}
+            sx={{ py: 0.85, gap: 1 }}
+          >
+            <Typography variant="caption" color="primary" sx={{ fontWeight: 700, minWidth: 20 }}>
+              #{n + 1}
+            </Typography>
+            <Typography variant="body2" noWrap sx={{ fontSize: '0.8rem', flex: 1 }}>
+              {item.text.slice(0, 60)}
+            </Typography>
+          </MenuItem>
+        ))}
+      </Menu>
+
+      {/* Model Selector Menu */}
       <Menu
         anchorEl={modelAnchor}
         open={Boolean(modelAnchor)}
         onClose={() => setModelAnchor(null)}
-        PaperProps={{ sx: { maxHeight: 380, minWidth: 260 } }}
+        PaperProps={{ sx: { maxHeight: 380, minWidth: 260, borderRadius: 3 } }}
       >
         {models.map((m) => (
           <MenuItem
@@ -1628,7 +1546,7 @@ export function UserChatPage() {
         anchorEl={apiTypeAnchor}
         open={Boolean(apiTypeAnchor)}
         onClose={() => setApiTypeAnchor(null)}
-        PaperProps={{ sx: { minWidth: 220 } }}
+        PaperProps={{ sx: { minWidth: 220, borderRadius: 3 } }}
       >
         {API_TYPES.map((ep) => (
           <MenuItem
@@ -1653,7 +1571,7 @@ export function UserChatPage() {
         anchorEl={reasoningAnchor}
         open={Boolean(reasoningAnchor)}
         onClose={() => setReasoningAnchor(null)}
-        PaperProps={{ sx: { minWidth: 180 } }}
+        PaperProps={{ sx: { minWidth: 180, borderRadius: 3 } }}
       >
         {[
           { value: 'low', label: 'Low（快速）' },
@@ -1680,11 +1598,7 @@ export function UserChatPage() {
       </Menu>
 
       {/* Session Context Menu */}
-      <Menu
-        anchorEl={menuAnchor}
-        open={Boolean(menuAnchor)}
-        onClose={() => setMenuAnchor(null)}
-      >
+      <Menu anchorEl={menuAnchor} open={Boolean(menuAnchor)} onClose={() => setMenuAnchor(null)}>
         <MenuItem
           onClick={() => {
             const target = sessions.find((s) => s.id === selectedSessionId);
@@ -1700,7 +1614,18 @@ export function UserChatPage() {
           onClick={async () => {
             if (selectedSessionId) {
               const target = sessions.find((s) => s.id === selectedSessionId);
-              await updateSession(selectedSessionId, { isPublic: !target?.isPublic });
+              const nextPub = !target?.isPublic;
+              await updateSession(selectedSessionId, { isPublic: nextPub });
+              if (nextPub) {
+                try {
+                  await copyToClipboard(`${window.location.origin}/chat/session/${selectedSessionId}`);
+                  showToast('会话已公开，分享链接已复制');
+                } catch {
+                  showToast('会话已公开');
+                }
+              } else {
+                showToast('会话已设为私密');
+              }
             }
             setMenuAnchor(null);
           }}
@@ -1764,7 +1689,7 @@ export function UserChatPage() {
         maxWidth="sm"
         fullWidth
       >
-        <DialogTitle sx={{ fontWeight: 600 }}>编辑消息</DialogTitle>
+        <DialogTitle sx={{ fontWeight: 600 }}>编辑消息并回滚继续</DialogTitle>
         <DialogContent>
           <TextField
             fullWidth
@@ -1781,27 +1706,39 @@ export function UserChatPage() {
         <DialogActions sx={{ px: 3, pb: 2.5 }}>
           <Button onClick={() => setEditMessageState(null)}>取消</Button>
           <Button variant="contained" onClick={handleSaveEditedMessage}>
-            保存
+            保存并继续
           </Button>
         </DialogActions>
       </Dialog>
 
-      {/* Message Info Dialog */}
+      {/* Message Telemetry Info Dialog (Server-Side Metrics) */}
       <Dialog open={Boolean(messageInfo)} onClose={() => setMessageInfo(null)} maxWidth="xs" fullWidth>
-        <DialogTitle sx={{ fontWeight: 600 }}>消息详情</DialogTitle>
+        <DialogTitle sx={{ fontWeight: 600 }}>消息详情（服务端指标）</DialogTitle>
         <DialogContent>
           {messageInfo && (
             <Stack spacing={1} sx={{ mt: 1 }}>
               <Typography variant="body2">模型: {messageInfo.model || '-'}</Typography>
-              <Typography variant="body2">
-                时间: {new Date(messageInfo.timestamp).toLocaleString()}
-              </Typography>
+              {messageInfo.apiType && <Typography variant="body2">端点: {messageInfo.apiType}</Typography>}
+              <Typography variant="body2">时间: {new Date(messageInfo.timestamp).toLocaleString()}</Typography>
+              {(messageInfo.avgTokensPerSecond ?? messageInfo.tokensPerSecond) !== undefined && (
+                <Typography variant="body2">
+                  平均速率: {(messageInfo.avgTokensPerSecond ?? messageInfo.tokensPerSecond)!.toFixed(1)} tok/s
+                </Typography>
+              )}
+              {messageInfo.ttftMs !== undefined && (
+                <Typography variant="body2">首字延迟 (TTFT): {(messageInfo.ttftMs / 1000).toFixed(2)}s</Typography>
+              )}
+              {messageInfo.thinkingDurationMs !== undefined && (
+                <Typography variant="body2">思考耗时: {(messageInfo.thinkingDurationMs / 1000).toFixed(1)}s</Typography>
+              )}
+              {messageInfo.durationMs !== undefined && (
+                <Typography variant="body2">总耗时: {(messageInfo.durationMs / 1000).toFixed(2)}s</Typography>
+              )}
               {messageInfo.usage && (
                 <>
+                  <Divider sx={{ my: 0.5 }} />
                   <Typography variant="body2">Prompt Tokens: {messageInfo.usage.prompt_tokens}</Typography>
-                  <Typography variant="body2">
-                    Completion Tokens: {messageInfo.usage.completion_tokens}
-                  </Typography>
+                  <Typography variant="body2">Completion Tokens: {messageInfo.usage.completion_tokens}</Typography>
                   <Typography variant="body2">Total Tokens: {messageInfo.usage.total_tokens}</Typography>
                 </>
               )}
@@ -1827,7 +1764,7 @@ export function UserChatPage() {
 
       <Snackbar
         open={snackbar.open}
-        autoHideDuration={2000}
+        autoHideDuration={2400}
         onClose={() => setSnackbar({ open: false, message: '' })}
         message={snackbar.message}
         anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}

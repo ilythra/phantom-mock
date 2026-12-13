@@ -10,7 +10,8 @@ function handleUnauthorized() {
   localStorage.removeItem('user');
 
   const pathname = window.location.pathname;
-  const isPublic = PUBLIC_PATHS.some((p) => pathname === p);
+  const isPublic =
+    PUBLIC_PATHS.some((p) => pathname === p) || pathname.startsWith('/chat/session/');
   if (hadToken || !isPublic) {
     if (pathname !== '/login' && pathname !== '/register') {
       const redirect = encodeURIComponent(pathname + window.location.search);
