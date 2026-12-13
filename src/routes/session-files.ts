@@ -506,20 +506,37 @@ router.post('/:id/files/download-zip', async (req: AuthRequest, res: Response) =
       return res.status(400).json({ error: 'No files in workspace' });
     }
 
+    const rawTitle = String(session.title || 'workspace')
+      .replace(/[\\/:*?"<>|\r\n]+/g, '_')
+      .trim()
+      .slice(0, 80) || 'workspace';
+    const asciiFallback =
+      rawTitle.replace(/[^\x20-\x7E]/g, '').replace(/["\\;]/g, '').trim() || 'workspace';
+    const encodedUtf8 = encodeURIComponent(`${rawTitle}.zip`);
+
     const archive = archiver('zip', { zlib: { level: 9 } });
 
     res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', `attachment; filename="${session.title || 'workspace'}.zip"`);
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${asciiFallback}.zip"; filename*=UTF-8''${encodedUtf8}`
+    );
 
     archive.on('error', (err: Error) => {
-      res.status(500).json({ error: err.message });
+      if (!res.headersSent) {
+        res.status(500).json({ error: err.message });
+      } else {
+        res.destroy(err);
+      }
     });
 
     archive.pipe(res);
     addToArchive(archive, session.fileTree);
     await archive.finalize();
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    if (!res.headersSent) {
+      res.status(500).json({ error: error.message });
+    }
   }
 });
 

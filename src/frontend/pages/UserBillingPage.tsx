@@ -99,14 +99,12 @@ export function UserBillingPage() {
 
   const fetchSettings = async () => {
     try {
-      const response = await axios.get('/api/settings', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const response = await axios.get('/api/settings/public');
       setSystemSettings({
         supportEmail: response.data.supportEmail || 'support@example.com',
       });
-    } catch (err: any) {
-      console.error('Failed to load settings:', handleError(err, false));
+    } catch {
+      // ignore non-critical public settings failure
     }
   };
 

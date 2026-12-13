@@ -6,6 +6,19 @@ import { sendTestEmail } from '../../email.js';
 
 const router: RouterType = Router();
 
+// GET /api/settings/public - 获取非敏感公开系统配置（无需管理员权限）
+router.get('/public', async (_req: Request, res: Response) => {
+  try {
+    const settings = await getSettings();
+    res.json({
+      supportEmail: settings.supportEmail || 'support@example.com',
+      siteName: (settings as any).siteName || 'Phantom Mock',
+    });
+  } catch {
+    res.status(500).json({ error: 'Failed to get public settings' });
+  }
+});
+
 // GET /api/settings - 获取系统设置
 router.get('/', adminMiddleware, async (req: Request, res: Response) => {
   try {

@@ -19,6 +19,7 @@ export function WorkspacePanel({ fileTree, sessionId, onFileTreeChange }: Worksp
   const [selectedNode, setSelectedNode] = useState<FileNode | null>(null);
   const [localTree, setLocalTree] = useState<FileNode[]>(fileTree);
   const [loading, setLoading] = useState(false);
+  const [downloadingZip, setDownloadingZip] = useState(false);
 
   useEffect(() => {
     setLocalTree(fileTree);
@@ -188,34 +189,43 @@ export function WorkspacePanel({ fileTree, sessionId, onFileTreeChange }: Worksp
           </Tooltip>
         )}
         <Tooltip title="Download all as ZIP">
-          <IconButton
-            size="small"
-            onClick={async () => {
-              try {
-                const token = localStorage.getItem('token');
-                const res = await fetch(`/api/session/${sessionId}/files/download-zip`, {
-                  method: 'POST',
-                  headers: token ? { Authorization: `Bearer ${token}` } : {},
-                });
-                if (!res.ok) {
-                  const err = await res.json().catch(() => ({}));
-                  console.error('Download ZIP failed:', err);
-                  return;
+          <span>
+            <IconButton
+              size="small"
+              disabled={downloadingZip}
+              onClick={async () => {
+                if (downloadingZip) return;
+                setDownloadingZip(true);
+                try {
+                  const token = localStorage.getItem('token');
+                  const res = await fetch(`/api/session/${sessionId}/files/download-zip`, {
+                    method: 'POST',
+                    headers: token ? { Authorization: `Bearer ${token}` } : {},
+                  });
+                  if (!res.ok) {
+                    const err = await res.json().catch(() => ({}));
+                    console.error('Download ZIP failed:', err);
+                    return;
+                  }
+                  const blob = await res.blob();
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = 'workspace.zip';
+                  document.body.appendChild(a);
+                  a.click();
+                  document.body.removeChild(a);
+                  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                } catch (e) {
+                  console.error('Download ZIP error:', e);
+                } finally {
+                  setDownloadingZip(false);
                 }
-                const blob = await res.blob();
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = 'workspace.zip';
-                a.click();
-                URL.revokeObjectURL(url);
-              } catch (e) {
-                console.error('Download ZIP error:', e);
-              }
-            }}
-          >
-            <Archive size={14} />
-          </IconButton>
+              }}
+            >
+              <Archive size={14} />
+            </IconButton>
+          </span>
         </Tooltip>
         <IconButton size="small" onClick={handleRefresh} disabled={loading}>
           <Terminal size={14} />
